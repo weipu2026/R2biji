@@ -95,7 +95,7 @@ test('A4:触屏下的图标按钮被放大到 ≥34px', () => {
     return Number(m[1]);
   };
   assert.ok(pick(/\.icon-btn\s*\{\s*width:\s*(\d+)px/, '.icon-btn 宽度') >= 34, '.icon-btn 触屏应 ≥34px');
-  assert.ok(pick(/\.foot-icon\s*\{\s*height:\s*(\d+)px/, '.foot-icon 高度') >= 34, '.foot-icon 触屏应 ≥34px');
+  assert.ok(pick(/\.foot-action\s*\{\s*height:\s*(\d+)px/, '.foot-action 高度') >= 34, '.foot-action 触屏应 ≥34px');
   assert.ok(pick(/\.top-theme\s*\{\s*width:\s*(\d+)px/, '.top-theme 宽度') >= 34, '.top-theme 触屏应 ≥34px');
 });
 

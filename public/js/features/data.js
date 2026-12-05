@@ -38,7 +38,7 @@ export function refreshExportDue(ctx) {
   const due = lib.listCategories().length > 0
     && (!last || Date.now() - last > 30 * 86400000);
   ctx.dom.byId('btnExport').classList.toggle('due', due);
-  if (due && !last) ctx.toast('还没导出过全库备份,建议先导出一份(左下角下载图标)', 'warn');
+  if (due && !last) ctx.toast('还没导出过全库备份,建议先导出一份(侧栏「工具 → 导出全库备份」)', 'warn');
 }
 
 /** 最近删除:回收站存在各分类密文内部的 trash 数组里,

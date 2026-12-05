@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-controls="pwInput pwBtn pwConfirm btnImportVault vaultImportInput btnLock btnMenu sideBackdrop btnAddCat btnRenameCat btnCatBackups btnDelCat btnAddNote btnEdit readView btnDone btnSaveNow btnRetrySave btnCopyAll btnDelNote btnHistory btnMono btnAddAtt attInput btnChangePw btnTrash btnBackupCenter btnExportMd readBody editTitle editTags editBody searchBox btnTheme btnHelpKeys btnImport importInput rememberDevice btnSettings btnPrint btnFav btnAllNotes">
+<html lang="zh-CN" data-controls="pwInput pwBtn pwConfirm btnImportVault vaultImportInput btnLock btnMenu sideBackdrop btnAddCat btnRenameCat btnCatBackups btnDelCat btnAddNote btnEdit readView btnDone btnSaveNow btnRetrySave btnCopyAll btnDelNote btnHistory btnMono btnAddAtt attInput btnChangePw btnTrash btnBackupCenter btnExportMd readBody editTitle editTags editBody searchBox btnTheme btnHelpKeys btnImport importInput rememberDevice btnSettings btnPrint btnFav btnAllNotes btnTools">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -75,16 +75,16 @@
   <div id="app" hidden>
     <header class="topbar">
       <button id="btnMenu" class="icon-btn menu-btn" title="打开菜单" aria-label="打开菜单" aria-expanded="false"></button>
-      <div class="brand-mini">加密笔记</div>
+      <div class="brand-mini"><img class="brand-mark" src="icon.svg" alt="" width="20" height="20">加密笔记</div>
       <div class="search-wrap">
-        <input id="searchBox" type="search" placeholder="搜索标题与正文…(Ctrl+K)" aria-label="搜索标题与正文" autocomplete="off">
+        <input id="searchBox" type="search" placeholder="搜索笔记…" aria-label="搜索标题与正文" autocomplete="off">
       </div>
       <!-- 初始为空:以前这里放一个 en dash 字形做占位,与「图标/符号只走 SVG」的口径冲突。
          状态栏本身是定宽 96px,空着也不会让右侧按钮跳动。 -->
       <span id="saveStatus" class="save-status" data-kind="ok"></span>
       <button id="btnRetrySave" class="status-retry" type="button" hidden title="立即重试保存未上传的改动">重试</button>
       <button id="btnTheme" class="top-theme" title="切换为深色" aria-label="切换为深色"></button>
-      <button id="btnLock" class="btn small" title="锁定并退出登录(清掉本机免密状态与内存中的明文;访问密钥不受影响,要清它在设置面板里)" aria-label="锁定">锁定</button>
+      <button id="btnLock" class="btn small" title="锁定并退出登录(清掉本机免密状态与内存中的明文;访问密钥不受影响,要清它在设置面板里)" aria-label="锁定"><span class="lock-label">锁定</span></button>
     </header>
 
     <div id="sideBackdrop" class="side-backdrop" hidden></div>
@@ -96,7 +96,8 @@
             <button id="btnAddCat" class="icon-btn" title="新建分类" aria-label="新建分类"></button>
           </div>
           <button id="btnAllNotes" class="all-notes-entry" title="跨分类浏览全部笔记,可按标签或收藏筛选">
-            <span>全部笔记</span><span class="all-notes-hint">标签 · 收藏</span>
+            <span id="allNotesIcon" class="all-notes-icon" aria-hidden="true"></span>
+            <span class="all-notes-label">全部笔记</span><span class="all-notes-hint">标签 · 收藏</span>
           </button>
           <ul id="catList" class="cat-list"></ul>
         </div>
@@ -113,23 +114,33 @@
         </div>
 
         <div class="side-foot">
-          <!-- 自动锁屏原在此处(一个裸 select)。2026-10-24 移入设置面板:
-               * 设置项散落三处(顶栏主题 / 侧栏底 / 编辑态等宽)没有统一入口,
-               * 新用户永远发现不了。现在统一收在左侧齿轮图标里。 -->
-          <button id="btnTrash" class="btn ghost tiny block side-trash" title="查看最近删除的笔记(保留 30 天)">最近删除</button>
-          <button id="btnBackupCenter" class="btn ghost tiny block side-trash" title="查看所有分类的服务器备份(含已删除/改名前的旧分类)">备份中心</button>
-          <div class="foot-icons">
-            <button id="btnSettings" class="icon-btn foot-icon" title="设置(主题 / 阅读排版 / 自动锁屏)" aria-label="设置"></button>
-            <button id="btnChangePw" class="icon-btn foot-icon" title="修改主密码" aria-label="修改主密码"></button>
-            <button id="btnExport" class="icon-btn foot-icon" title="导出全库备份" aria-label="导出全库备份"></button>
-            <button id="btnImport" class="icon-btn foot-icon" title="从备份恢复(.zip)或导入 .md" aria-label="从备份恢复或导入 Markdown"></button>
-            <!-- 键盘快捷键清单。已有 9 个快捷键但此前没有任何地方集中展示,新用户全靠试;
-                 桌面端再给一个 ? 的全局入口(见 shell.js)。 -->
-            <button id="btnHelpKeys" class="icon-btn foot-icon" title="键盘快捷键(按 ? 也可以)" aria-label="键盘快捷键"></button>
-            <button id="btnCleanBlobs" class="icon-btn foot-icon" title="清理未引用图片" aria-label="清理未引用图片"></button>
-            <!-- 服务器备份读取入口:忘了说「旧版已备份」但没入口拿回来的问题 -->
-            <button id="btnCatBackups" class="icon-btn foot-icon" title="查看当前分类的历史备份并恢复" aria-label="历史备份"></button>
-            <button id="btnDelCat" class="icon-btn foot-icon danger" title="删除当前分类(需二次确认,删除前会先备份;备份失败则取消删除)" aria-label="删除当前分类"></button>
+          <div class="side-foot-actions">
+            <button id="btnSettings" class="icon-btn foot-action" data-label="设置" title="设置(主题 / 阅读排版 / 自动锁屏)" aria-label="设置"></button>
+            <button id="btnTools" class="icon-btn foot-action" data-label="工具" title="数据、备份与分类工具" aria-label="工具" aria-expanded="false" aria-controls="toolsMenu"></button>
+          </div>
+          <!-- 低频操作收进这里:此前 8 枚图标平铺在 280px 侧栏底部,必然溢出。
+               保留原 id,shell.js 的点击接线与测试不用改。 -->
+          <div id="toolsMenu" class="tools-menu" role="menu" aria-label="工具" hidden>
+            <div class="tools-menu-head">
+              <span>工具</span><span class="tools-menu-hint">数据 · 分类 · 安全</span>
+            </div>
+            <div class="tools-group">
+              <button id="btnTrash" class="icon-btn tool-item" role="menuitem" data-label="最近删除" title="查看最近删除的笔记(保留 30 天)" aria-label="最近删除"></button>
+              <button id="btnBackupCenter" class="icon-btn tool-item" role="menuitem" data-label="备份中心" title="查看所有分类的服务器备份(含已删除/改名前的旧分类)" aria-label="备份中心"></button>
+            </div>
+            <div class="tools-sep"></div>
+            <div class="tools-group">
+              <button id="btnExport" class="icon-btn tool-item" role="menuitem" data-label="导出全库备份" title="导出全库备份" aria-label="导出全库备份"></button>
+              <button id="btnImport" class="icon-btn tool-item" role="menuitem" data-label="从备份恢复 / 导入" title="从备份恢复(.zip)或导入 .md" aria-label="从备份恢复或导入 Markdown"></button>
+              <button id="btnCleanBlobs" class="icon-btn tool-item" role="menuitem" data-label="清理未引用图片" title="清理未引用图片" aria-label="清理未引用图片"></button>
+              <button id="btnCatBackups" class="icon-btn tool-item" role="menuitem" data-label="当前分类历史备份" title="查看当前分类的历史备份并恢复" aria-label="当前分类历史备份"></button>
+              <button id="btnDelCat" class="icon-btn tool-item danger" role="menuitem" data-label="删除当前分类" title="删除当前分类(需二次确认,删除前会先备份;备份失败则取消删除)" aria-label="删除当前分类"></button>
+            </div>
+            <div class="tools-sep"></div>
+            <div class="tools-group">
+              <button id="btnChangePw" class="icon-btn tool-item" role="menuitem" data-label="修改主密码" title="修改主密码" aria-label="修改主密码"></button>
+              <button id="btnHelpKeys" class="icon-btn tool-item" role="menuitem" data-label="键盘快捷键" title="键盘快捷键(按 ? 也可以)" aria-label="键盘快捷键"></button>
+            </div>
           </div>
           <!-- accept 同时收 .zip 与 .md/.txt:zip 走「从备份恢复」,md/txt 走「批量导入」
              (按扩展名在 change 里分流,见 shell.js)。图标由 shell.js 注入。 -->
@@ -144,8 +155,8 @@
           <div class="read-head">
             <h1 id="readTitle"></h1>
             <div class="read-actions">
-              <button id="btnCopyAll" class="btn ghost small">复制全文</button>
-              <button id="btnExportMd" class="btn ghost small" title="下载为 .md 文件">.md</button>
+              <button id="btnCopyAll" class="btn ghost small" title="复制全文">复制</button>
+              <button id="btnExportMd" class="btn ghost small" title="下载为 .md 文件">导出</button>
               <button id="btnHistory" class="btn ghost small" title="查看本笔记的历史版本(每次保存自动留档)">历史</button>
               <button id="btnFav" class="btn ghost small" aria-pressed="false" title="收藏后可在「全部笔记」里筛出来">收藏</button>
               <button id="btnPrint" class="btn ghost small" title="打印或存为 PDF(只输出标题与正文,不带界面)">打印</button>

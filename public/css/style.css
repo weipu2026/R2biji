@@ -10,34 +10,23 @@
  * ============================================================ */
 
 :root {
-  --bg: #faf8f2;            /* 页面底:象牙白 */
+  /* 2026-12-05 UI 重排:整体从中性偏暖的「象牙纸」收到更克制的灰白纸面。
+   * 保留唯一一枚黛蓝作强调,其余靠层级、留白和 1px 线分隔。 */
+  --bg: #f6f6f3;            /* 页面底:冷灰白 */
   --panel: #ffffff;         /* 纸面 */
-  --side: #f7f5ef;          /* 侧栏:略深一档的暖纸 */
-  --border: #e6e1d4;        /* 发丝线 */
-  --border-strong: #d8d2c4;
-  --text: #26251f;          /* 暖墨 */
-  /* 次要文字色 = 同一个值身兼两职:① 正文级文字(H3 标题/提示/计数/空态)
-   * ② 图标色(.icon-btn)。两者的对比度门槛不同 —— 图标(非文本元素)只要 3:1,
-   * 正文要 4.5:1(WCAG AA SC 1.4.3)。#8d8778 此前是 3.58:1:图标够、正文不够,
-   * 破绽就藏在这里(20+ 处文字用它)。
-   *
-   * ⚠️ 这个值要同时对**三种背景**达标,不是两种:panel #ffffff(纸面)、
-   *    side #f7f5ef(侧栏)、bg #faf8f2(页面底)。#7a7466 只过了前两种
-   *    (4.65 / 4.26 / 4.38),只有第一种过线 —— 第一版就栽在这里。
-   * ⚠️ 达标只对「三种纸面底」成立:**更深的底**(悬停行 --hover 4.42、置顶行
-   *    --accent-weak 4.21、选中行 --sel 3.90)仍不到 4.5 → 落在那些底上的次要文字
-   *   单独提到 --text(见 .cat-count / .search-item-snippet 的悬停·置顶规则)。
-   * 现取 #757060:4.95 / 4.54 / 4.66,三种全过线;与正文 #26251f 的层次差
-   * 仍有 3.10:1(比达标所需只多让出 0.21),「次要」的分层感基本没损失。
-   * 再深(#6f6a5b)虽然更保险,但层次差掉到 2.84,次要色会开始跟正文抢。
-   * 暗色主题 #8b919b 实测 4.77:1,已达标,未动。 */
-  --muted: #757060;
+  --side: #eeeeea;          /* 侧栏:比页面底深半档 */
+  --border: #e2e2dc;        /* 发丝线 */
+  --border-strong: #cfcfc8;
+  --text: #1e1e1c;          /* 近黑墨 */
+  /* 次要文字色同时用于图标。对 panel / side / bg 三种底均需 ≥4.5:1
+   * (#6b6b64:5.37 / 4.61 / 4.96),与正文仍留 3.11:1 的层级差。 */
+  --muted: #6b6b64;
   --accent: #2f5a92;        /* 黛蓝:主按钮/选中条/光标/链接 */
   --accent-hover: #25487a;
   --accent-weak: #e8edf5;   /* 黛蓝淡底(聚焦圈/强调钮悬停) */
-  --sel: #eae4d4;           /* 列表选中:暖纸签底 */
-  --hover: #f5f2ea;         /* 列表悬停 */
-  --hover-weak: rgba(38, 37, 31, .06);
+  --sel: #e7e7e1;           /* 列表选中:中性纸签底 */
+  --hover: #f1f1ed;         /* 列表悬停 */
+  --hover-weak: rgba(30, 30, 28, .06);
   --danger: #a32d2d;
   --danger-weak: #f7ecea;
   --warn: #8a5b13;
@@ -49,24 +38,24 @@
   --toast-warn-fg: #fff;
   --mark-bg: #f7ecd8;       /* 高亮:淡琥珀 */
   --code-bg: #f4f1e9;
-  --radius: 6px;
-  --radius-lg: 12px;
+  --radius: 8px;
+  --radius-lg: 14px;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, "Courier New", monospace;
   --serif: Georgia, "Noto Serif SC", "Source Han Serif SC", "STZhongsong", SimSun, serif;
-  /* 锁屏背景的两团淡晕(纸感暖色 wash,几乎不可见) */
-  --grad1: #f1eee5;
-  --grad2: #f5f1e8;
+  /* 锁屏背景的两团淡晕(纸感灰白 wash,几乎不可见) */
+  --grad1: #efefec;
+  --grad2: #f4f4f1;
   /* 结构分界线:分栏的 1px 实线,比发丝线重半档 */
-  --edge: #dcd6c8;
+  --edge: #dcdcd5;
   /* 焦点圈(键盘可达性的可见承诺) */
   --ring: 0 0 0 3px rgba(47, 90, 146, .15);
   /* 玻璃层:隔着一层磨砂能透出底色(--glass-strong 给文字密集面) */
-  --glass-strong: rgba(255, 255, 255, .84);
-  --glass-border: rgba(255, 255, 255, .65);
+  --glass-strong: rgba(255, 255, 255, .88);
+  --glass-border: rgba(255, 255, 255, .7);
   /* 阴影分层:近处一道锐影定边界,远处一片软影定悬浮高度 */
-  --glass-shadow: 0 12px 40px rgba(60, 50, 30, .16);
-  --glass-shadow-sm: 0 4px 16px rgba(60, 50, 30, .14);
-  --paper-shadow: 0 1px 2px rgba(60, 50, 30, .05), 0 8px 28px rgba(60, 50, 30, .07);
+  --glass-shadow: 0 16px 44px rgba(20, 22, 26, .14);
+  --glass-shadow-sm: 0 4px 16px rgba(20, 22, 26, .12);
+  --paper-shadow: 0 1px 2px rgba(20, 22, 26, .04), 0 10px 30px rgba(20, 22, 26, .06);
   /* 微交互缓动:快出慢收,比 linear 高级一档 */
   --ease: cubic-bezier(.25, .6, .3, 1);
   /* ── 阅读排版偏好(2026-10-24 A1;features/reading.js 写这三个变量)──
@@ -157,7 +146,7 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
 
 /* 键盘焦点圈:所有可交互元素统一可见 */
 .btn:focus-visible, .icon-btn:focus-visible, .top-theme:focus-visible,
-.ed-btn:focus-visible, .foot-icon:focus-visible, select:focus-visible {
+.ed-btn:focus-visible, .foot-action:focus-visible, select:focus-visible {
   outline: none;
   box-shadow: var(--ring);
 }
@@ -461,7 +450,7 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 9px 16px;
+  padding: 11px 18px;
   background: var(--panel);
   border-bottom: 1px solid var(--edge);
 }
@@ -469,27 +458,21 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
   font-family: var(--serif);
   font-weight: 700;
   font-size: 15px;
-  letter-spacing: 2px;
+  letter-spacing: 1.2px;
   color: var(--text);
-  display: flex; align-items: center; gap: 7px;
+  display: flex; align-items: center; gap: 8px;
   flex-shrink: 0;
 }
-/* 品牌黛蓝圆点(锁屏同款记号) */
-.brand-mini::after {
-  content: '';
-  width: 5px; height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  opacity: .85;
-}
+.brand-mark { width: 20px; height: 20px; border-radius: 5px; display: block; }
 
 .search-wrap { flex: 1; max-width: 520px; position: relative; }
 .search-wrap input {
   width: 100%;
+  height: 36px;
   border: 1px solid var(--border);
   background: var(--bg);
   border-radius: var(--radius);
-  padding: 7px 12px;
+  padding: 0 12px;
   outline: none;
   transition: border-color .15s, background .15s, box-shadow .15s;
 }
@@ -498,6 +481,7 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
   border-color: var(--accent);
   box-shadow: var(--ring);
 }
+.save-status { margin-left: auto; }
 
 /* 保存状态:徽章化(纯文字太弱,状态要一眼可辨) */
 .save-status {
@@ -557,75 +541,119 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
 .layout { flex: 1; display: flex; min-height: 0; }
 
 .sidebar {
-  width: 280px;
-  min-width: 280px;
+  width: 296px;
+  min-width: 296px;
   background: var(--side);
   border-right: 1px solid var(--edge);
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
-.side-sec { padding: 14px 10px 8px; border-bottom: 1px solid var(--edge); }
-.side-sec.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: none; }
+.side-sec { padding: 16px 12px 10px; border-bottom: 1px solid var(--edge); }
+.side-sec.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: none; padding-top: 12px; }
 
 .side-head {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 0 6px 9px;
-  font-size: 11px;
-  letter-spacing: 1.5px;
+  padding: 0 6px 10px;
+  font-size: 10.5px;
+  letter-spacing: 1.6px;
+  text-transform: uppercase;
   color: var(--muted);
 }
-#activeCatName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+#activeCatName {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: 13px; letter-spacing: 0; text-transform: none;
+}
 .side-head-btns { display: flex; gap: 2px; }
 
+/* 底部只留两枚「设置 / 工具」;低频动作全部收进工具菜单。 */
 .side-foot {
+  position: relative;
   border-top: 1px solid var(--edge);
   padding: 10px 12px;
   padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); /* iOS/PWA 小白条会遮住底部按钮 */
-  display: grid;
-  gap: 8px;
 }
-.foot-row {
-  display: flex; align-items: center; justify-content: space-between;
-  font-size: 13px; color: var(--muted);
-}
-.foot-row select {
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 3px 6px;
-  background: var(--panel);
-  color: var(--text);
-}
-
-/* 左下角功能按钮:一排等宽图标钮;功能名在 title/aria-label 里 */
-.foot-icons { display: flex; gap: 6px; }
-.foot-icon {
+.side-foot-actions { display: flex; gap: 8px; }
+.foot-action {
   flex: 1;
   width: auto;
-  height: 32px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel);
-  font-size: 15px;
   color: var(--muted);
+  font-size: 12px;
   transition: border-color .15s, color .15s, background .15s;
 }
-.foot-icon:hover {
+.foot-action::after { content: attr(data-label); }
+.foot-action:hover {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-weak);
 }
-/* 内联矢量图标:块级显示防 baseline 空隙,描边继承 currentColor */
-.foot-icon svg { display: block; margin: 0 auto; }
-/* 危险类图标(删除当前分类):悬停才变红,平时与普通图标无异,不勾引误碰 */
-.foot-icon.danger:hover { border-color: var(--danger); color: var(--danger); background: var(--danger-weak); }
-/* 导出备份到期提醒:图标右上角小红点,导出成功后消失 */
-.foot-icon { position: relative; }
-.foot-icon.due::after {
+.foot-action.open { border-color: var(--accent); color: var(--accent); background: var(--accent-weak); }
+.foot-action svg { width: 15px; height: 15px; flex: none; }
+.foot-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 工具菜单:从底栏向上弹出,不占侧栏高度,也不再撑破 280px */
+.tools-menu {
+  position: absolute;
+  left: 12px; right: 12px;
+  bottom: calc(100% + 8px);
+  z-index: 75;
+  max-height: min(70vh, 470px);
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--glass-shadow);
+  animation: tools-in .16s var(--ease);
+}
+@keyframes tools-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+.tools-menu-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  padding: 7px 10px 8px;
+  color: var(--text); font-size: 12px; font-weight: 600;
+}
+.tools-menu-hint { color: var(--muted); font-size: 10.5px; font-weight: 400; letter-spacing: .04em; }
+.tools-group { display: grid; gap: 1px; }
+.tools-sep { height: 1px; margin: 5px 9px; background: var(--border); }
+.tools-menu .tool-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: 35px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+}
+.tools-menu .tool-item::after { content: attr(data-label); }
+.tools-menu .tool-item svg { width: 16px; height: 16px; flex: none; opacity: .72; }
+.tools-menu .tool-item:hover { background: var(--hover); }
+.tools-menu .tool-item:hover svg { opacity: 1; }
+.tools-menu .tool-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tools-menu .tool-item.danger { color: var(--danger); }
+.tools-menu .tool-item.danger:hover { background: var(--danger-weak); }
+.tools-menu .tool-item.due { position: relative; }
+.tools-menu .tool-item.due::before {
   content: '';
   position: absolute;
-  top: -3px; right: -3px;
-  width: 8px; height: 8px;
+  top: 8px; right: 10px;
+  width: 7px; height: 7px;
   border-radius: 50%;
   background: var(--danger);
 }
@@ -1144,7 +1172,6 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
 mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
 
 /* 最近删除 */
-.side-trash { font-size: 12px; }
 .trash-row {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 7px 2px;
@@ -1277,8 +1304,15 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
 
 /* ---------- 窄屏(手机):双栏改抽屉 ---------- */
 @media (max-width: 760px) {
-  .topbar { flex-wrap: wrap; }
+  .topbar { flex-wrap: wrap; gap: 10px; padding: 10px 12px; position: relative; z-index: 50; }
+  .brand-mini { font-size: 14px; letter-spacing: 1px; }
+  .brand-mark { width: 18px; height: 18px; }
   .search-wrap { flex: 1 1 100%; order: 3; }
+  .save-status { width: auto; min-width: 76px; padding: 5px 8px; font-size: 10.5px; }
+  /* 手机顶栏一行放不下「锁定」二字:保留锁形图标,文字只在桌面显示。 */
+  #btnLock { width: 30px; height: 30px; padding: 0; gap: 0; justify-content: center; }
+  #btnLock .lock-label { display: none; }
+  #btnLock svg { width: 15px; height: 15px; }
   .menu-btn { display: inline-flex; }
   .layout { overflow: hidden; }
 
@@ -1305,8 +1339,9 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
   .side-backdrop {
     position: fixed; inset: 0;
     background: rgba(38, 37, 31, .4);
-    backdrop-filter: blur(3px);
-    -webkit-backdrop-filter: blur(3px);
+    /* 手机上抽屉已足够清楚:去掉遮罩的实时模糊,省一层合成,也避免顶栏残影 */
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     z-index: 70;
     animation: fade-in .18s ease-out;
   }
@@ -1325,6 +1360,8 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
   .edit-hint { display: none; }
   .lock-card { margin: 16px; padding: 22px 18px; }
   .toast { left: 12px; right: 12px; transform: none; }
+  /* 抽屉打开时底部有工具条:toast 上移,避免盖住「设置 / 工具」 */
+  #toasts, #toasts[popover] { bottom: calc(76px + env(safe-area-inset-bottom, 0px)); }
 }
 
 /* 触屏设备没有 hover:操作按钮常显,否则永远点不到 */
@@ -1343,7 +1380,7 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
    * 触屏下 .cat-btns/.note-btns 已改 static 常显,不再依赖浮层宽度,
    * 所以放大不影响「两列图钉对齐」的净空等式(那条只约束桌面浮层)。 */
   .icon-btn { width: 34px; height: 34px; }
-  .foot-icon { height: 38px; }
+  .foot-action { height: 38px; }
   .ed-btn { height: 32px; min-width: 38px; }
   .top-theme { width: 34px; height: 34px; }
   /* 触屏:按钮常显,没有浮层要躲 → 槽位的 34px 净空失去意义,收回 8px,
@@ -1516,17 +1553,21 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
 
 /* ============ 全库视图 / 标签 / 收藏 ============ */
 .all-notes-entry {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
-  width: 100%; margin: 2px 0 8px; padding: 9px 10px;
-  border: 1px dashed var(--border); border-radius: var(--radius);
-  background: transparent; color: var(--text); font: inherit; text-align: left;
+  display: flex; align-items: center; gap: 9px;
+  width: 100%; min-height: 38px; margin: 4px 0 10px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); font: inherit; text-align: left;
   cursor: pointer;
+  transition: border-color .15s, background .15s;
 }
-.all-notes-entry:hover { background: var(--hover); border-color: var(--accent); }
+.all-notes-entry:hover { background: var(--hover); border-color: var(--border-strong); }
 .all-notes-entry:disabled { opacity: .55; cursor: progress; }
-.all-notes-entry:disabled:hover { background: transparent; border-color: var(--border); }
+.all-notes-entry:disabled:hover { background: var(--panel); border-color: var(--border); }
 .all-notes-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.all-notes-hint { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.all-notes-icon { display: inline-flex; color: var(--muted); }
+.all-notes-icon svg { width: 16px; height: 16px; }
+.all-notes-label { font-size: 13px; font-weight: 600; }
+.all-notes-hint { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
 
 .read-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 16px; }
 .tag-chip {

@@ -189,7 +189,11 @@ function bindEvents(ctx) {
   $('btnAddCat').innerHTML = ICON.plus;
   $('btnAddNote').innerHTML = ICON.plus;
   $('btnRenameCat').innerHTML = ICON.pencil;
-  $('btnTrash').insertAdjacentHTML('afterbegin', ICON.trash + ' ');
+  $('btnTrash').innerHTML = ICON.trash;
+  $('btnBackupCenter').innerHTML = ICON.history;
+  $('btnTools').innerHTML = ICON.more;
+  const allNotesIcon = $('allNotesIcon');
+  if (allNotesIcon) allNotesIcon.innerHTML = ICON.list;
   $('btnCopyAll').insertAdjacentHTML('afterbegin', ICON.copy + ' ');
   $('pwToggle').innerHTML = ICON.eye;
   /* 顶栏「锁定」与底栏五枚图标:原本在 index.html 里各写一份内联 SVG,
@@ -329,6 +333,39 @@ function bindEvents(ctx) {
   /* ── 集中设置面板(2026-10-24 A2):侧栏那枚滑杆图标 ── */
   $('btnSettings').innerHTML = ICON.sliders;
   $('btnSettings').addEventListener('click', () => ctx.openSettings());
+
+  /* ── 工具菜单(2026-12-05):低频动作从底栏搬进向上弹出的分组菜单,
+   *    解决 280px 侧栏里 8 枚图标 + 两个文字按钮必然溢出的问题。 ── */
+  const toolsBtn = $('btnTools');
+  const toolsMenu = $('toolsMenu');
+  const setToolsOpen = (open) => {
+    if (!toolsBtn || !toolsMenu) return;
+    toolsMenu.hidden = !open;
+    toolsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toolsBtn.classList.toggle('open', open);
+  };
+  if (toolsBtn && toolsMenu) {
+    toolsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setToolsOpen(toolsMenu.hidden);
+    });
+    toolsMenu.addEventListener('click', (e) => {
+      const hit = e.target && typeof e.target.closest === 'function'
+        ? e.target.closest('button') : null;
+      if (hit) setToolsOpen(false);
+    });
+    document.addEventListener('click', (e) => {
+      if (toolsMenu.hidden) return;
+      const inside = (el) => el && typeof el.contains === 'function' && el.contains(e.target);
+      if (inside(toolsMenu) || inside(toolsBtn)) return;
+      setToolsOpen(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || toolsMenu.hidden) return;
+      setToolsOpen(false);
+      toolsBtn.focus();
+    });
+  }
 
   /* ── 打印(2026-10-24 B2):阅读态操作条那枚打印机 ──
    * 只负责调浏览器打印;「打印出来只有标题与正文」由 style.css 的
