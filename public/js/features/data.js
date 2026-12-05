@@ -109,10 +109,24 @@ function restoreFromTrash(ctx, catName, note, row) {
   ctx.toast(`已恢复到「${catName}」`);
 }
 
-function purgeFromTrash(ctx, catName, note, row) {
+async function purgeFromTrash(ctx, catName, note, row) {
   const lib = ctx.store.get('lib');
+  if (!lib) return;
   const cat = lib.categoryInfo(catName);
   if (!cat?.data) return;
+  const yes = await ctx.modal({
+    type: 'confirm', danger: true,
+    title: '彻底删除这篇笔记?',
+    text: `「${note.title || '无标题'}」将从回收站永久移除;保存后不可恢复(若云端备份中心仍保留旧版,可在那里尝试找回;不保证包含这一版)。`,
+    okLabel: '彻底删除',
+  });
+  if (!yes || ctx.store.get('lib') !== lib) return;
+  // 弹窗期间别的标签页可能已保存过这个分类:cat.data 已被整体替换。
+  // 继续改手里这份旧明文,下一次保存会把别人的新版本盖回去。
+  if (!cat.data || lib.categoryInfo(catName)?.data !== cat.data) {
+    ctx.toast('分类刚刚在别处更新过,已取消这次彻底删除;请重试', 'warn');
+    return;
+  }
   cat.data.trash = (cat.data.trash || []).filter((t) => t.id !== note.id);
   ctx.markDirty(catName);
   row.remove();

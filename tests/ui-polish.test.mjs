@@ -147,8 +147,10 @@ test('B1:Ctrl/⌘+Shift+L 锁定:要求 shiftKey、confirmDiscard:false、锁完
    * 恰恰把老板键废掉。所以这不是「可选优化」,是功能成立的前提。 */
   assert.match(seg, /ctx\.lockNow\(\{\s*confirmDiscard:\s*false\s*\}\)/,
     '老板键必须传 confirmDiscard:false,否则会被确认框拦住');
-  assert.match(seg, /n\s*>\s*0\s*&&\s*ctx\.toast\(/,
-    '有未保存改动时(n > 0)锁完必须**如实告知**被放弃的改动,不能静默丢数据');
+  assert.match(seg, /const dropped = typeof res === 'number'/,
+    '老板键必须消费 lockNow 的结构化返回值(dropped)');
+  assert.match(seg, /dropped <= 0/, '有未保存改动时(dropped > 0)锁完必须**如实告知**,不能静默丢数据');
+  assert.match(seg, /ctx\.toast\(/, '老板键必须有用户可见提示');
   // ★ 2026-10-11 审计 P3:promise 链必须有 .catch,否则 lockNow 抛错会冒泡成 unhandledrejection
   assert.match(seg, /\.catch\(/, '老板键的 promise 链必须有 .catch(不能裸 .then)');
 });
@@ -183,6 +185,7 @@ test('B1:lockNow 回传被放弃的未保存分类数(真跑一遍,并验证取�
   const ctx = {
     store: { get, set: () => {} },
     saveAll: () => Promise.resolve(),
+    persistDraftsNow: async () => ({ written: 2, failed: 0, total: 2 }),
     stopIdleTimer: () => {},
     api: {}, session: {},
   };
@@ -190,10 +193,35 @@ test('B1:lockNow 回传被放弃的未保存分类数(真跑一遍,并验证取�
   const showLock = () => {};
   const body = src[0].replace(/^export\s+/, '');      // new Function 里不能有 export
   const lockNow = new Function('releaseSession', 'showLock', `${body}\n; return lockNow;`)(releaseSession, showLock);
-  const dropped = await lockNow(ctx, { confirmDiscard: false });
-  assert.equal(dropped, 2, `必须回传「清空前」的未保存分类数(实际拿到 ${dropped})`);
+  const res = await lockNow(ctx, { confirmDiscard: false });
+  assert.equal(res.dropped, 2, `必须回传「清空前」的未保存分类数(实际拿到 ${res.dropped})`);
+  assert.equal(res.drafted, 2, '草稿真实写入数也要回传');
+  assert.equal(res.draftFailed, 0, '草稿失败数也要回传');
   // 顺带证明替身本身是真的清了(dirty 已被 releaseSession 归零)
   assert.equal(dirtySize, 0, '替身的 releaseSession 必须真的清空 dirty,否则上一条断言无判别力');
+});
+
+test('B1:草稿写入抛错时必须把失败数配平,不能回传 draftFailed:0', async () => {
+  const src = /export async function lockNow\(ctx, \{[\s\S]*?\n\}/.exec(lockJs);
+  assert.ok(src, '必须能取出 lockNow 的函数体');
+  let dirtySize = 2;
+  const get = (k) => (k === 'dirty' ? { size: dirtySize } : undefined);
+  const ctx = {
+    store: { get, set: () => {} },
+    saveAll: () => Promise.resolve(),
+    persistDraftsNow: async () => { throw new Error('IndexedDB 被禁用'); },
+    stopIdleTimer: () => {},
+    api: {}, session: {},
+  };
+  const releaseSession = () => { dirtySize = 0; };
+  const body = src[0].replace(/^export\s+/, '');
+  const lockNow = new Function('releaseSession', 'showLock',
+    `${body}\n; return lockNow;`)(releaseSession, () => {});
+  const res = await lockNow(ctx, { confirmDiscard: false });
+  assert.equal(res.dropped, 2);
+  assert.equal(res.draftFailed, 2,
+    '★ 草稿写失败必须计入 failed;否则调用方会谎称「已留加密草稿」');
+  assert.equal(res.drafted, 0);
 });
 
 /* ---------- B4 非图片附件 ---------- */
@@ -415,7 +443,9 @@ test('P3:下载统一走 ctx.downloadUrl(消掉内联锚点重复)', () => {
 test('P3:远端锁定也要消费回传的 dropped(别静默丢本端改动)', () => {
   const seg = /if \(msg\.type === 'locked'\)\s*\{([\s\S]*?)\n  \}/.exec(uiJs);
   assert.ok(seg, '必须能取出 onTabMessage 的 locked 分支');
-  assert.match(seg[1], /\.then\(\(n\) => n > 0 && toast\(/, '必须消费 lockNow 的返回值并提示');
+  assert.match(seg[1], /const dropped = typeof res === 'number'/, '必须消费 lockNow 的结构化返回值');
+  assert.match(seg[1], /draftFailed/, '必须区分“已留草稿”和“草稿写入失败”');
+  assert.match(seg[1], /toast\(/, '必须提示被放弃的本端改动');
 });
 
 /* ---------- 2026-10-11(本批):离线提示 / 静态样式 / 回收站剩余天数 ---------- */

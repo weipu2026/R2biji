@@ -287,13 +287,16 @@ test('P2 正对照:真的跑满页数上限时必须出声(静默截断无从诊
   const warns = [];
   const realWarn = console.warn;
   console.warn = (...a) => { warns.push(a.map(String).join(' ')); };
-  let cats;
+  let error = null;
   try {
-    cats = (await (await call(env, 'GET', '/api/cats', { headers: h })).json()).cats;
+    await call(env, 'GET', '/api/cats', { headers: h });
+  } catch (e) {
+    error = e;
   } finally {
     console.warn = realWarn;
   }
-  assert.equal(cats.length, 50, '前提:单页 1 条 × 50 页上限 = 只拿得到 50 个');
+  assert.equal(error?.code, 'list-truncated',
+    '★ 截断时必须 fail closed,不能把前 50 页当全量交给导出/清理');
   assert.ok(warns.some((w) => /截断/.test(w)),
     '★ 确实截断了却一声不响,用户只会看到对象「凭空消失」而无从诊断');
 });
@@ -465,6 +468,32 @@ test('备份滚动:同一分类反复覆盖,备份保留上限 10 份', async ()
     });
   }
   assert.equal(env.VAULT.backupCount('日志'), 10);
+});
+
+test('备份轮换:CAS 失败时不得先轮换旧备份(一次失败的重试会永久少一份历史)', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  const key = encodeURIComponent('日志');
+  await call(env, 'PUT', `/api/cat?key=${key}`, {
+    body: new Uint8Array([0]), headers: { ...h, 'if-none-match': '*' },
+  });
+  for (let i = 0; i < 10; i++) {
+    const cur = await call(env, 'GET', `/api/cat?key=${key}`, { headers: h });
+    const etag = cur.headers.get('etag');
+    await call(env, 'PUT', `/api/cat?key=${key}`, {
+      body: new Uint8Array([i + 1]),
+      headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
+    });
+  }
+  assert.equal(env.VAULT.backupCount('日志'), 10, '前提:先攒满 10 份');
+
+  const stale = await call(env, 'PUT', `/api/cat?key=${key}`, {
+    body: new Uint8Array([99]),
+    headers: { ...h, 'if-match': '"stale-etag"', 'x-backup-required': '1' },
+  });
+  assert.equal(stale.status, 412);
+  assert.equal(env.VAULT.backupCount('日志'), 10,
+    '★ CAS 失败时只该撤回这次刚写的新备份,绝不能把一份旧备份轮换掉');
 });
 
 test('分类删除:必须带 If-Match(缺头 → 428),备份后删除,GET → 404', async () => {

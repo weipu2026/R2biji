@@ -57,7 +57,7 @@ function renderableLib(extra = {}) {
 
 /** 造一个只有「甲 / 乙」两个分类的 Library 桩。 */
 function libStub({ jia, yi = [], appendResult = { ok: true }, withYi = true } = {}) {
-  const calls = { load: [], appended: [], counts: [] };
+  const calls = { load: [], appended: [], removed: [], counts: [] };
   const state = {
     甲: { data: { notes: jia.map((n, i) => ({ ...n, order: (i + 1) * 1000 })), trash: [] } },
   };
@@ -72,6 +72,15 @@ function libStub({ jia, yi = [], appendResult = { ok: true }, withYi = true } = 
       calls.appended.push(n);
       if (appendResult.ok && state[n]) state[n].data.notes.push(note);
       return appendResult;
+    },
+    removeNoteFromCategory: async (n, id) => {
+      calls.removed.push([n, id]);
+      const notes = state[n]?.data?.notes;
+      if (!notes) return { ok: true, missing: true };
+      const idx = notes.findIndex((x) => x.id === id);
+      if (idx < 0) return { ok: true, missing: true };
+      notes.splice(idx, 1);
+      return { ok: true, missing: false };
     },
     setCatCounts: async (pairs) => { calls.counts.push(pairs); return true; },
   };
@@ -201,7 +210,7 @@ test('★ moveNoteToCategory:目标先落盘、源后删;篇数一次写两处',
     assert.equal(state['乙'].data.notes.length, 1, '目标里多了一篇');
     assert.equal(state['乙'].data.notes[0].id, 'k2');
     assert.deepEqual(state['甲'].data.notes.map((n) => n.id), ['k1'], '源里少了一篇');
-    assert.deepEqual(rec.dirty, ['甲'], '★ 源分类要标脏,交给常规保存流水线落盘');
+    assert.deepEqual(calls.removed, [['甲', 'k2']], '★ 目标成功后必须立即把源落盘删除,不能只标脏等下一轮');
     assert.deepEqual(calls.counts, [{ 甲: 1, 乙: 1 }], '★ 两处篇数必须**一次**写完(拆两次就是两次网络往返)');
     assert.deepEqual(rec.sent, [{ type: 'cat-saved', name: '乙' }], '目标分类的云端版本变了 → 通知其他标签页');
     assert.equal(st.get('activeNoteId'), null, '搬走的正是当前在读的那篇 → 选中态要清掉');

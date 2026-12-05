@@ -142,26 +142,51 @@ export function normalizeNoteData(raw) {
     throw new FormatError('笔记数据结构异常');
   }
   const now = Date.now();
-  const notes = raw.notes.map((n, i) => ({
-    // 先铺开原对象:多端版本不同步时,新版本加的可选字段不得在白名单重建中丢失
-    ...(n && typeof n === 'object' && !Array.isArray(n) ? n : {}),
-    id: typeof n?.id === 'string' && n.id ? n.id : newNoteId(i),
-    title: typeof n?.title === 'string' ? n.title : '无标题',
-    content: typeof n?.content === 'string' ? n.content : '',
-    order: Number.isFinite(n?.order) ? n.order : (i + 1) * 1000,
-    pin: n?.pin === true, // 置顶标记;老数据无此字段 = false,脏值(字符串等)收敛为布尔
-    createdAt: Number.isFinite(n?.createdAt) ? n.createdAt : now,
-    updatedAt: Number.isFinite(n?.updatedAt) ? n.updatedAt : now,
-    attachments: Array.isArray(n?.attachments)
-      ? n.attachments
-        .filter((a) => a && typeof a.file === 'string')
-        // spread-first:多端版本错配时,attachments 里的**新增可选字段**(如 mime/size)
-        // 不能因为本版本不认识就被静默抹掉(与 notes 顶层的 ...n 同一策略,2026-10-06 审计)
-        .map((a) => ({ ...a, file: a.file, name: typeof a.name === 'string' ? a.name : a.file }))
-      : [],
-    // 版本历史引用(内容寻址 blob 名,最新在前):归一化收敛脏数据,超上限丢最旧
-    snaps: normalizeSnaps(n?.snaps),
-  }));
+  const notes = [];
+  const byId = new Map();
+  for (const [i, n] of raw.notes.entries()) {
+    const note = {
+      // 先铺开原对象:多端版本不同步时,新版本加的可选字段不得在白名单重建中丢失
+      ...(n && typeof n === 'object' && !Array.isArray(n) ? n : {}),
+      id: typeof n?.id === 'string' && n.id ? n.id : newNoteId(i),
+      title: typeof n?.title === 'string' ? n.title : '无标题',
+      content: typeof n?.content === 'string' ? n.content : '',
+      order: Number.isFinite(n?.order) ? n.order : (i + 1) * 1000,
+      pin: n?.pin === true, // 置顶标记;老数据无此字段 = false,脏值(字符串等)收敛为布尔
+      createdAt: Number.isFinite(n?.createdAt) ? n.createdAt : now,
+      updatedAt: Number.isFinite(n?.updatedAt) ? n.updatedAt : now,
+      attachments: Array.isArray(n?.attachments)
+        ? n.attachments
+          .filter((a) => a && typeof a.file === 'string')
+          // spread-first:多端版本错配时,attachments 里的**新增可选字段**(如 mime/size)
+          // 不能因为本版本不认识就被静默抹掉(与 notes 顶层的 ...n 同一策略,2026-10-06 审计)
+          .map((a) => ({ ...a, file: a.file, name: typeof a.name === 'string' ? a.name : a.file }))
+        : [],
+      // 版本历史引用(内容寻址 blob 名,最新在前):归一化收敛脏数据,超上限丢最旧
+      snaps: normalizeSnaps(n?.snaps),
+    };
+    // 同一笔记重复 id 属于损坏数据。按 updatedAt 取较新的一份,但把两边的
+    // 附件/快照引用取并集 —— 否则另一份引用的 blob 会被清理误判成孤儿。
+    const prev = byId.get(note.id);
+    if (!prev) {
+      byId.set(note.id, note);
+      notes.push(note);
+      continue;
+    }
+    const keep = (note.updatedAt || 0) >= (prev.updatedAt || 0) ? note : prev;
+    const other = keep === note ? prev : note;
+    const atts = new Map();
+    for (const a of [...keep.attachments, ...other.attachments]) {
+      if (a?.file && !atts.has(a.file)) atts.set(a.file, a);
+    }
+    keep.attachments = [...atts.values()];
+    keep.snaps = normalizeSnaps([...keep.snaps, ...other.snaps]);
+    if (keep !== prev) {
+      const idx = notes.indexOf(prev);
+      if (idx >= 0) notes[idx] = keep;
+      byId.set(keep.id, keep);
+    }
+  }
 
   // 回收站:同一密文文件内的延期删除区(trash 数组,条目 = 笔记 + deletedAt)。
   // 读取时统一归一并清除过期项(TRASH_DAYS 天),条目超上限丢最旧的 ——

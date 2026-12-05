@@ -458,18 +458,19 @@ export function renderEditAttachments(ctx, note) {
 
 export async function addAttachments(ctx, files) {
   const S = ctx.store;
+  const lib = S.get('lib');
+  if (!lib) return;
   const activeCat = S.get('activeCat');
-  const cat = S.get('lib').categoryInfo(activeCat);
+  const cat = lib.categoryInfo(activeCat);
   const note = ctx.activeNoteData();
   if (!cat || !note) return;
   const added = [];
   for (const file of files) {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { file: blobName } = await S.get('lib').addAttachment(bytes, file.name);
-      const entry = { file: blobName, name: file.name };
-      added.push(entry);
-      note.attachments.push(entry);
+      const { file: blobName } = await lib.addAttachment(bytes, file.name);
+      if (S.get('lib') !== lib) return; // 锁屏/换库:已上传的 blob 留给清理,绝不再碰旧会话
+      added.push({ file: blobName, name: file.name });
     } catch (e) {
       ctx.toast(F.offlineBlobMessage(isOffline(),
         '离线状态:添加附件需要联网',
@@ -477,6 +478,7 @@ export async function addAttachments(ctx, files) {
     }
   }
   if (!added.length) return;
+  if (S.get('lib') !== lib) return;
   // 上传途中可能收到另一标签页的 cat-saved → cat.data 被整体换掉(置 null 或换新
   // 对象),对旧引用直接解引用曾在这里 TypeError、已入库附件引用悬空。
   // 改为把已入库的附件合并进最新数据对象:
@@ -484,10 +486,22 @@ export async function addAttachments(ctx, files) {
     const live = cat.data.notes.find((n) => n.id === note.id);
     if (live) {
       const have = new Set(live.attachments.map((a) => a.file));
-      for (const a of added) if (!have.has(a.file)) live.attachments.push(a);
+      for (const a of added) {
+        if (have.has(a.file)) continue;
+        have.add(a.file);
+        live.attachments.push(a);
+      }
       live.updatedAt = Date.now();
       ctx.markDirty(activeCat);
-      renderEditAttachments(ctx, live);
+      // 只在「同一分类 + 同一篇 + 仍在编辑」时重画;用户已切走时不能把旧附件
+      // chip 画到当前编辑区(chip 的删除回调还指向旧 note)。
+      if (S.get('activeCat') === activeCat
+        && S.get('activeNoteId') === note.id
+        && S.get('editing')) {
+        renderEditAttachments(ctx, live);
+      } else {
+        ctx.toast(`附件已添加到原笔记「${note.title || '无标题'}」`, 'warn');
+      }
       return;
     }
   }
@@ -501,13 +515,21 @@ let addingNote = false;
 export async function addNote(ctx) {
   const S = ctx.store;
   if (addingNote) return; // 双击会造出两条「无标题」:忙态守卫
+  const lib = S.get('lib');
+  if (!lib) return;
   const activeCat = S.get('activeCat');
   if (!activeCat) { ctx.toast('先选择一个分类', 'warn'); return; }
   addingNote = true;
   try {
-    const cat = S.get('lib').categoryInfo(activeCat);
+    const cat = lib.categoryInfo(activeCat);
     if (!cat) return;
-    await S.get('lib').loadCategory(activeCat);
+    await lib.loadCategory(activeCat);
+    if (S.get('lib') !== lib) return;
+    if (S.get('activeCat') !== activeCat) {
+      // 加载期间用户切了分类:不要在旧分类里偷偷造一篇,也不要把它标到新分类上
+      ctx.toast('分类已切换,未新建笔记;请在新分类里重试', 'warn');
+      return;
+    }
     if (!cat.data) return; // 加载失败已在下面提示,这里别再解引用
     const sorted = F.sortNotes(cat.data.notes);
     const note = {
@@ -651,12 +673,27 @@ export async function moveNoteToCategory(ctx, noteId, toName) {
     }
 
     /* —— 目标已落盘,现在才动源 —— */
-    const idx = src.data.notes.findIndex((n) => n.id === noteId);
-    if (idx >= 0) src.data.notes.splice(idx, 1);
-    ctx.markDirty(fromName);
+    try {
+      await lib.removeNoteFromCategory(fromName, noteId);
+    } catch (e) {
+      /* 源删除失败:目标已经有一份副本,必须尝试撤回,否则用户看到「移动失败」
+       * 却同时得到两篇。撤回失败时如实说明,不假装成功。 */
+      let rolledBack = false;
+      try {
+        await lib.removeNoteFromCategory(toName, noteId);
+        rolledBack = true;
+      } catch { /* 目标也被并发改过:保留两份,下面如实报 */ }
+      ctx.toast(
+        rolledBack
+          ? `移动到「${toName}」失败:${e.message};目标副本已撤回,源分类未变`
+          : `移动未完成:源分类与目标副本都还在(${e.message});请刷新后手动确认`,
+        'error',
+      );
+      return false;
+    }
     // 两处篇数合并成**一次** vault 条件写(拆成两次就是两次网络往返)
     lib.setCatCounts({
-      [fromName]: src.data.notes.length,
+      [fromName]: src.data ? src.data.notes.length : 0,
       [toName]: dst.data ? dst.data.notes.length : 0,
     }).then(() => ctx.renderCategoryList()).catch(() => { /* 徽章晚一拍对齐,正文不受影响 */ });
     // 目标分类的云端版本变了 → 通知其他标签页那张表失效(源分类的控制流在保存成功后自己发)

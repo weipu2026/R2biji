@@ -90,6 +90,14 @@ test('没有活动会话时 releaseSession 也不报错,并如实报告 false', 
   assert.equal(deps.calls.clearSession, 1, '即使没有 lib,令牌与会话仍必须清干净');
 });
 
+test('releaseSession 必须复位 cleanupBusy(否则解锁后第一次保存永远被冻结)', () => {
+  const store = new Store();
+  store.set('lib', fakeLibrary());
+  store.set('cleanupBusy', true);
+  releaseSession(store, fakeDeps());
+  assert.equal(store.get('cleanupBusy'), false);
+});
+
 test('★ releaseSession:必须把 Library 手里最新的 vault.json 交还给会话态', () => {
   // 背景(2026-09-28 真机探针):store.vaultJson 只在 boot 时拉过一次;而
   // 改主密码(换 KDF 盐与 wrap)、调序/置顶(只改 catMeta)都只更新 Library 自己那份副本。
@@ -166,6 +174,17 @@ test('autoLock:有改动没存上时必须如实报数,不得只说「已自动�
   assert.match(t.msg, /已自动锁屏/, '仍要说明已经锁上了');
   assert.match(t.msg, /2 个/, '★ 必须报出**具体数量** —— 静默丢改动是本项目反复修过的 P1');
   assert.match(t.msg, /服务器上的是完整版本/, '要安抚住「云端是不是也没了」这个疑问');
+});
+
+test('autoLock:草稿真的没写成时必须说「未能保存草稿」,不能谎称已留草稿', async () => {
+  const { calls, ctx } = fakeLockCtx(() => ({
+    dropped: 2, drafted: 0, draftFailed: 2, draftTotal: 2,
+  }));
+  await autoLock(ctx);
+  const t = calls.toasts[0];
+  assert.match(t.msg, /2 个/, '仍要报出被放弃的分类数');
+  assert.match(t.msg, /未能保存加密草稿/, '草稿失败必须如实说,不能默认「已留草稿」');
+  assert.match(t.msg, /可能丢失/, '要明确告知风险');
 });
 
 test('★ autoLock:锁定失败必须报错,不许沉默(会话没释放、明文还在屏幕上)', async () => {

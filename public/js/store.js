@@ -50,6 +50,7 @@ export function defaultState() {
     autoSaveTimer: null,   // 空闲自动保存的 setTimeout 句柄
     statusTimer: null,     // 状态栏防抖刷新的 setTimeout 句柄
     idleTimer: null,       // 自动锁屏的 setTimeout 句柄
+    cleanupBusy: false,    // 孤儿清理进行中:冻结自动保存,宁可不存也不能让清点面漂移
   };
 }
 

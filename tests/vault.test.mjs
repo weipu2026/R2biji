@@ -87,6 +87,29 @@ test('normalizeNoteData:宽容读取、补默认值', () => {
   assert.equal(out2.notes[0].attachments.length, 1);
 });
 
+test('normalizeNoteData:重复 id 归一为一篇,较新正文胜出,附件/快照取并集', () => {
+  const out = normalizeNoteData({
+    notes: [
+      {
+        id: 'dup', title: '旧标题', content: '旧正文', updatedAt: 10,
+        attachments: [{ file: 'old.png', name: 'old.png' }],
+        snaps: [{ file: 'old.md', ts: 1 }],
+      },
+      {
+        id: 'dup', title: '新标题', content: '新正文', updatedAt: 20,
+        attachments: [{ file: 'new.png', name: 'new.png' }],
+        snaps: [{ file: 'new.md', ts: 2 }],
+      },
+    ],
+  });
+  assert.equal(out.notes.length, 1, '同一 id 不能留下两篇幽灵副本');
+  assert.equal(out.notes[0].title, '新标题', 'updatedAt 较新的那份应当是正文来源');
+  assert.deepEqual(out.notes[0].attachments.map((a) => a.file).sort(), ['new.png', 'old.png'],
+    '★ 两边的附件引用都必须保留:漏掉哪一份,清理就会把仍在备份/历史里用的 blob 删掉');
+  assert.deepEqual(out.notes[0].snaps.map((s) => s.file).sort(), ['new.md', 'old.md'],
+    '快照引用同样取并集');
+});
+
 test('normalizeNoteData:pin 归一为布尔(缺失=false,脏值收敛),加密往返保留', async () => {
   const out = normalizeNoteData({
     notes: [{ id: 'a', pin: true }, { id: 'b', pin: 'yes' }, { id: 'c' }, { id: 'd', pin: false }],

@@ -137,6 +137,9 @@ export function releaseSession(store, { api, session }) {
     const el = typeof document === 'undefined' ? null : document.getElementById(id);
     if (el) el.textContent = '';
   }
+  // 清理进行中被锁定:旧清理会被 Library.destroyed 守卫中止,但这枚 UI 标志
+  // 属于当前会话,必须一起复位,否则解锁后第一次自动保存会永远被冻结。
+  store.set('cleanupBusy', false);
   return !!lib;
 }
 
@@ -146,8 +149,10 @@ export function releaseSession(store, { api, session }) {
  *   broadcast:false      = 收到别的标签页的「锁定」通知,不再回声;
  *   confirmDiscard:false = 远端锁定(另一端已结束会话)不弹确认直接锁;
  *                          老板键同样传 false —— 确认框的「取消」分支会把它废掉。
- * @returns {Promise<number|undefined>} 锁定后**被放弃**的未保存分类数(0 = 全都存上了);
- *   用户在确认框里选了「暂不锁定」时返回 undefined(什么都没发生)。调用方可据此如实提示。
+ * @returns {Promise<{dropped:number,drafted:number,draftFailed:number,draftTotal:number}|undefined>}
+ *   dropped = 锁后仍未存到服务器的分类数(0 = 全都存上了);drafted/draftFailed = 本地加密草稿的
+ *   真实写入结果,调用方必须按它说话,不能把「没存上服务器」误说成「已留草稿」。用户在确认框里
+ *   选了「暂不锁定」时返回 undefined(什么都没发生)。
  */
 export async function lockNow(ctx, { broadcast = true, confirmDiscard = true } = {}) {
   const S = ctx.store;
@@ -181,29 +186,58 @@ export async function lockNow(ctx, { broadcast = true, confirmDiscard = true } =
     const yes = await ctx.modal({
       type: 'confirm', danger: true,
       title: '还有未保存的改动',
-      text: `${S.get('dirty').size} 个分类的改动尚未保存成功。锁定会退出登录,但这些改动会以**加密草稿**留在这台设备上,下次解锁可以恢复(服务器上的版本不受影响)。确定锁定吗?`,
+      text: `${S.get('dirty').size} 个分类的改动尚未保存成功。锁定会退出登录;这些改动会**先尝试**写入本机加密草稿,若写入失败会明确提示(服务器上的版本不受影响)。确定锁定吗?`,
       /* ★ 主按钮不能是「删除」(2026-10-18 审计 H3):这颗按钮是 danger 样式,
        *   而 lock.js 是**唯一**用 danger:true 弹非删除确认框的地方 —— 文案沿用
        *   mkBtn 的默认值时会显示红色的「删除」,用户会以为锁定会删数据。 */
-      okLabel: '锁定并保留草稿',
+      okLabel: '锁定并尝试保留草稿',
     });
     if (!yes) return;
   }
   /* ★ 释放会话前把内存里的未保存改动加密落进 IndexedDB(2026-12-05 审计 P0-3):
    *   此前 releaseSession 直接 clearAllDirty,「已放弃」只弹一句 toast,改动真的没了。
-   *   草稿写失败不阻断锁定(锁屏的安全优先级更高),但会在返回的 dropped 里如实计数。 */
-  try { await ctx.persistDraftsNow(); } catch { /* 草稿是增强项,不能挡住锁屏 */ }
+   *   草稿写失败不阻断锁定(锁屏的安全优先级更高),但必须把真实结果回传给调用方;
+   *   不能因为「dirty > 0」就默认草稿一定写成了。 */
+  let draft = { written: 0, failed: 0, total: S.get('dirty').size };
+  try {
+    const raw = await ctx.persistDraftsNow();
+    if (raw && typeof raw === 'object') {
+      draft = {
+        written: Number(raw.written) || 0,
+        failed: Number(raw.failed) || 0,
+        total: Number(raw.total) || S.get('dirty').size,
+      };
+    } else if (typeof raw === 'number') {
+      // 兼容旧的测试/调用方替身:数字只能说明写成了几份,其余按脏分类数补齐失败数
+      const total = S.get('dirty').size;
+      draft = { written: raw, failed: Math.max(0, total - raw), total };
+    }
+  } catch { /* 草稿是增强项,不能挡住锁屏;失败数由下面的 dirty 数如实回传 */ }
   /* ★ 走到这里,还没存上的改动会被下面的 releaseSession → clearAllDirty 丢掉。
    *   把数量**回传给调用方**:没有确认框的入口(老板键 / 远端锁定)也得能如实告知,
    *   否则就是「静默丢数据」—— 恰是本项目反复修过的 P1 那一类(2026-10-11 加)。 */
   const dropped = S.get('dirty').size;
+  if (draft.total === 0 && dropped > 0) {
+    draft = { written: draft.written, failed: Math.max(draft.failed, dropped - draft.written), total: dropped };
+  }
+  /* ★ 草稿结果的「账」必须自己配平:调用方可能只回写了一半字段、或 persistDraftsNow
+   *   直接抛错(total 有、failed 为 0)。不配平的话上面 dropped > 0 会走到「已留草稿」,
+   *   恰好把「没写成」谎报成「留了」。 */
+  if (draft.total > 0) {
+    draft.failed = Math.max(draft.failed, draft.total - draft.written);
+  }
   // 先通知再清:锁定会清掉共享的 localStorage 会话,不通知的话
   // 另一个标签页还开着就等于「锁定」没生效(它的内存里还留着令牌与明文)
   if (broadcast) S.get('tabs')?.send({ type: 'locked' });
   releaseSession(S, { api: ctx.api, session: ctx.session });
   ctx.stopIdleTimer();
   showLock(ctx, S.get('vaultJson') ? 'unlock' : 'setup');
-  return dropped;
+  return {
+    dropped,
+    drafted: draft.written,
+    draftFailed: draft.failed,
+    draftTotal: draft.total,
+  };
 }
 
 /**
@@ -224,9 +258,9 @@ export async function lockNow(ctx, { broadcast = true, confirmDiscard = true } =
  * @returns {Promise<void>}
  */
 export async function autoLock(ctx) {
-  let dropped = 0;
+  let lockResult = null;
   try {
-    dropped = (await ctx.lockNow({ confirmDiscard: false })) || 0;
+    lockResult = await ctx.lockNow({ confirmDiscard: false });
   } catch (e) {
     /* ★ 锁定**失败**时必须说出来(2026-10-12 全站审计 P1):
      *   这个函数的全部意义就是「不谎报已锁」——静默 return 的话,
@@ -235,7 +269,19 @@ export async function autoLock(ctx) {
     ctx.toast(`自动锁屏失败(${e?.message || e}),明文仍在屏幕上 —— 请手动锁定`, 'error');
     return;
   }
-  if (dropped > 0) {
+  const dropped = typeof lockResult === 'number'
+    ? lockResult
+    : (Number(lockResult?.dropped) || 0);
+  const draftFailed = typeof lockResult === 'object' && lockResult
+    ? (Number(lockResult.draftFailed) || 0)
+    : 0;
+  if (dropped > 0 && draftFailed > 0) {
+    ctx.toast(
+      `已自动锁屏 · ${dropped} 个分类的改动未存上,其中 ${draftFailed} 个未能保存加密草稿,改动可能丢失`
+      + '(服务器上的是完整版本)',
+      'warn',
+    );
+  } else if (dropped > 0) {
     ctx.toast(`已自动锁屏 · ${dropped} 个分类的改动未存上,已留加密草稿,解锁后可恢复(服务器上的是完整版本)`, 'warn');
   } else {
     ctx.toast('已自动锁屏', 'warn');

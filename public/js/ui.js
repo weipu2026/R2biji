@@ -702,15 +702,24 @@ function cancelDraftTimer(name) {
 /** 锁屏 / 关闭页面前的最后一写:把当前所有脏分类的明文加密落盘。
  *  保存本身可能已经成功(此时 dirty 为空),所以这里只处理真正还脏着的。 */
 async function persistDraftsNow() {
-  if (!S.lib) return 0;
+  if (!S.lib) return { written: 0, failed: 0, total: 0 };
   const names = [...S.dirty];
-  let wrote = 0;
+  const failed = [];
+  let written = 0;
   for (const name of names) {
-    if (!S.lib) break;
+    if (!S.lib) {
+      failed.push(...names.slice(written + failed.length));
+      break;
+    }
     cancelDraftTimer(name);
-    if (await S.lib.persistDraft(name)) wrote += 1;
+    try {
+      if (await S.lib.persistDraft(name)) written += 1;
+      else failed.push(name);
+    } catch {
+      failed.push(name);
+    }
   }
-  return wrote;
+  return { written, failed: failed.length, total: names.length };
 }
 
 /**
@@ -724,6 +733,14 @@ async function persistDraftsNow() {
  */
 function saveAll() {
   if (!S.lib || S.dirty.size === 0) return Promise.resolve();
+  // 清理未引用图片期间冻结保存:清点面必须是一份不动的快照;这段时间的新编辑
+  // 留在 dirty 里,清理结束后的补跑会统一保存。不能为了「立刻存」而让清理基于
+  // 半旧明文删 blob(blob 没有备份层)。
+  if (S.get('cleanupBusy')) {
+    S.resavePending = true;
+    setStatus('清理未引用图片中…', 'busy');
+    return Promise.resolve();
+  }
   if (S.saving) { S.resavePending = true; return S.savePromise || Promise.resolve(); }
   S.saving = true;
   setStatus('保存中…', 'busy');
@@ -869,6 +886,27 @@ function syncCatCounts(pairs) {
  * 降级路径(单元测试的瘦身 stub / 库未完全初始化):保留原来的三选一弹窗,
  * 但文案改为如实描述「以云端为准会丢弃本机改动」,并且同样不再自动重试。
  */
+/**
+ * 分类数据被异步替换(冲突合并/草稿恢复)后刷新视图。
+ * ★ 若用户在这轮保存期间又编辑了同一分类(preserveEditor=true),绝不能重填
+ *   编辑框:那会把刚敲的新内容盖掉;此时只刷新列表,保留编辑态与脏标记。
+ */
+function refreshCategoryAfterReplace(name, { preserveEditor = false } = {}) {
+  if (!S.lib || S.activeCat !== name) return;
+  renderNoteList(ctx);
+  if (!S.editing) {
+    renderReadView(ctx);
+    return;
+  }
+  if (preserveEditor) return;
+  if (activeNoteData(ctx)) {
+    enterEditMode(ctx); // 用当前 note 重填编辑框,丢弃合并前那份旧文本
+  } else {
+    S.patch({ editing: false, activeNoteId: null });
+    renderReadView(ctx);
+  }
+}
+
 async function handleConflict(name, round = 0) {
   if (!S.lib) return;
   const cat = S.lib.categoryInfo(name);
@@ -966,16 +1004,19 @@ async function handleConflict(name, round = 0) {
     const r = await S.lib.saveCategory(name, { backupRequired: true });
     if (!S.lib) return;
     if (r?.ok) {
-      if (S.lib) S.clearDirtyIfUnchanged(name, genAtStart);
+      const clean = S.clearDirtyIfUnchanged(name, genAtStart);
       if (S.lib && !S.dirty.has(name)) {
         cancelDraftTimer(name);
         S.lib.discardDraft(name);
       }
+      // 合并期间用户若又改了同一分类,clean=false:只刷新列表,保留编辑框里的新输入;
+      // 否则用合并后的 note 重填编辑框,避免下一次「完成」把旧文本再盖回去。
+      refreshCategoryAfterReplace(name, { preserveEditor: !clean });
       S.tabs?.send({ type: 'cat-saved', name });
       syncCatCounts([[name, catNow.data?.notes?.length ?? null]]);
       toast(merged.conflicts.length
-        ? `「${name}」已按逐篇选择合并保存`
-        : `「${name}」已自动合并双方改动`);
+        ? `「${name}」已按逐篇选择合并保存${clean ? '' : ';你在合并期间的新编辑已保留'}`
+        : `「${name}」已自动合并双方改动${clean ? '' : ';你在合并期间的新编辑已保留'}`);
       refreshSaveStatus();
       return;
     }
@@ -1057,7 +1098,17 @@ function onTabMessage(msg) {
     // 别的标签页锁了 → 本端也锁。lockNow 会先尽力保存一次,并回传确实没存上的分类数
     // (★ 2026-10-11 审计 P3:此前不看返回值 —— 本端未保存的改动被静默丢弃、用户毫不知情)
     Promise.resolve(lockNow(ctx, { broadcast: false, confirmDiscard: false }))
-      .then((n) => n > 0 && toast(`已在别处锁定 · ${n} 个分类的改动没能存上`, 'warn'))
+      .then((res) => {
+        const dropped = typeof res === 'number' ? res : (Number(res?.dropped) || 0);
+        if (dropped <= 0) return;
+        const draftFailed = typeof res === 'object' && res ? (Number(res.draftFailed) || 0) : 0;
+        toast(
+          draftFailed > 0
+            ? `已在别处锁定 · ${dropped} 个分类的改动没能存上,其中 ${draftFailed} 个未能保存草稿`
+            : `已在别处锁定 · ${dropped} 个分类的改动没能存上,已留加密草稿`,
+          'warn',
+        );
+      })
       .catch(() => {});
     return;
   }
@@ -1315,14 +1366,22 @@ async function offerDraftRecovery() {
       continue;
     }
     const when = fmtTime(draft.savedAt || Date.now());
+    /* 解锁后用户可能已经先写了几行;此时直接恢复会把新输入盖掉。
+     * 明确告知并让用户选择,默认文案不再是「无条件恢复」。 */
+    const dirtyNow = S.get('dirty').has(meta.cat);
     const restore = await modal({
       type: 'confirm',
+      danger: dirtyNow,
       title: `发现「${meta.cat}」的本地草稿`,
       text: `${when} 有 ${draft.data.notes.length} 篇未保存的改动留在这台设备上。`
-        + '恢复会把草稿写回云端(服务器会先备份当前版本);若这期间其他设备也改过,会进入逐篇合并,不会静默覆盖。',
-      okLabel: '恢复草稿',
+        + (dirtyNow
+          ? '\n\n当前分类还有未保存的新编辑;恢复草稿会覆盖这些新编辑。'
+          : '')
+        + '\n恢复会把草稿写回云端(服务器会先备份当前版本);若这期间其他设备也改过,会进入逐篇合并,不会静默覆盖。',
+      okLabel: dirtyNow ? '覆盖并恢复' : '恢复草稿',
     });
     if (!S.lib) return;
+    if (restore === null) break; // Esc = 这次先不处理;不要紧接着再弹下一个,把选择权还给用户
     if (restore) {
       const cat = S.lib.categoryInfo(meta.cat);
       if (!cat) continue;
@@ -1332,6 +1391,8 @@ async function offerDraftRecovery() {
       cat.lastSeenEtag = draft.etag || 'stale-local-draft';
       cat.base = Array.isArray(draft.base) ? new Map(draft.base) : null;
       markDirty(meta.cat);
+      // 先把当前视图换成草稿内容(编辑态也要重填),再走保存;否则界面上还是旧正文。
+      refreshCategoryAfterReplace(meta.cat);
       await saveAll();
       if (!S.lib) return;
       /* 保存可能失败/冲突/被 Esc 挂起:只有真的不脏了才报「已恢复并保存」。 */

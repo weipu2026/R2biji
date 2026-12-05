@@ -177,10 +177,25 @@ async function listAll(bucket, prefix) {
   }
   if (truncated) {
     // 循环跑满 50 页仍有游标 = 后面还有对象被截断。个人库到不了 5 万个对象,
-    // 但真到了必须出声 —— 静默截断会让「备份明明存在却看不到」无从诊断
+    // 但真到了必须出声 —— 静默截断会让「备份明明存在却看不到」无从诊断。
     console.warn(`listAll: ${prefix} 达到 ${MAX_LIST_PAGES} 页上限,仅返回前 ${objects.length} 个对象,其余被截断`);
   }
-  return objects;
+  return { objects, truncated };
+}
+
+/** 超长清单的 fail-closed 错误:调用方绝不能把前 50 页当全量。 */
+class ListTruncatedError extends Error {
+  constructor(prefix, count) {
+    super(`对象清单超过安全上限(前缀 ${prefix},已读取 ${count} 个);为避免误删/漏导出,本次操作已中止`);
+    this.code = 'list-truncated';
+    this.status = 507;
+  }
+}
+
+/** 必须拿到完整清单的路径(导出、清理、重名检查)用这个,不要直接解构 objects。 */
+function requireCompleteList(prefix, result) {
+  if (result.truncated) throw new ListTruncatedError(prefix, result.objects.length);
+  return result.objects;
 }
 
 /* ---------------- 访问控制 ---------------- */
@@ -298,33 +313,45 @@ function shortRand() {
   return s;
 }
 
-/** 写入一份备份并滚动轮换。oldBytes 由调用方在覆盖/删除前读好。
- *  ★ 返回结果而不是抛异常,调用方按场景决定语义:
- *    · 常规保存(先 CAS 后备份):失败只回 backup:'failed',主数据已成功,不能反悔;
- *    · 不可逆动作(删除 / 强制覆盖 / 改主密码):**先备份后覆盖**,
- *      失败必须中止并回 503 —— 否则就是「先毁掉再告诉用户没备份」。
- *  ★ 备份写失败不能连累主保存还有一层原因:客户端会拿着请求失败前的旧 etag
- *    反复重试,每次都撞 412,陷入「保存成功却报错」的死循环。 */
+/** 写入一份备份;轮换由调用方在**主数据确认提交之后**调用 rotateBackups。
+ *  ★ 不能在这里顺手轮换:改密码/删除/强制覆盖都是「先备份后 CAS」,若 CAS 412,
+ *    discardBackup 只能撤回刚写的新备份,无法恢复已经被轮换删掉的旧备份 ——
+ *    一次失败的重试会永久少一份真正有用的历史版本。 */
 async function writeBackup(env, backupBase, oldBytes) {
   try {
-    if (!oldBytes || oldBytes.length === 0) return { ok: true, key: null };
+    if (!oldBytes || oldBytes.length === 0) return { ok: true, key: null, basePrefix: null };
     const basePrefix = `${BACKUP_PREFIX}${backupBase}/`;
     const key = `${basePrefix}${backupFileName(backupBase, Date.now(), shortRand())}`;
     await env.VAULT.put(key, oldBytes);
-    const names = (await listAll(env.VAULT, basePrefix)).map((o) => o.key.slice(basePrefix.length));
-    for (const fname of planBackupRotation(names, KEEP_BACKUPS_PER_CATEGORY)) {
-      try { await env.VAULT.delete(basePrefix + fname); } catch { /* 轮换失败可容忍 */ }
-    }
-    return { ok: true, key };
+    return { ok: true, key, basePrefix };
   } catch (e) {
     console.error(`[jmbiji] 写备份失败(${backupBase}):`, e);
-    return { ok: false, key: null, message: String(e?.message || e) };
+    return { ok: false, key: null, basePrefix: null, message: String(e?.message || e) };
+  }
+}
+
+/** 主数据已经提交成功后,把该分类的备份滚动到保留份数。
+ *  失败只记日志,不影响已经成功的主数据;清单不完整时整次跳过,绝不删。 */
+async function rotateBackups(env, written) {
+  if (!written?.ok || !written.basePrefix) return;
+  try {
+    const listed = await listAll(env.VAULT, written.basePrefix);
+    if (listed.truncated) {
+      console.warn(`[jmbiji] 备份轮换跳过:${written.basePrefix} 清单超过安全上限`);
+      return;
+    }
+    const names = listed.objects.map((o) => o.key.slice(written.basePrefix.length));
+    for (const fname of planBackupRotation(names, KEEP_BACKUPS_PER_CATEGORY)) {
+      try { await env.VAULT.delete(written.basePrefix + fname); } catch { /* 轮换失败可容忍 */ }
+    }
+  } catch (e) {
+    console.warn(`[jmbiji] 备份轮换失败(${written.basePrefix}):`, e);
   }
 }
 
 /** 条件写被拒(412)/删除被拒时,把「为这次操作刚写下的备份」撤回:
- *  被拒绝的写入没有替换任何版本,不该在备份里混进一份没被替换的副本,
- *  也不该因一次失败的重试挤掉真正有用的旧备份。 */
+ *  被拒绝的写入没有替换任何版本,不该在备份里混进一份没被替换的副本。
+ *  ★ 因为轮换移到提交成功之后,这里不需要、也不会动任何旧备份。 */
 async function discardBackup(env, written) {
   if (!written?.ok || !written.key) return;
   try { await env.VAULT.delete(written.key); } catch { /* 撤回失败只多一份冗余,可容忍 */ }
@@ -334,9 +361,10 @@ async function discardBackup(env, written) {
 async function latestBackupAt(env, base) {
   try {
     const prefix = `${BACKUP_PREFIX}${base}/`;
-    const objects = await listAll(env.VAULT, prefix);
+    const listed = await listAll(env.VAULT, prefix);
+    if (listed.truncated) return 0; // 清单不完整就保守地当作「该备份」,宁可多写一份
     let latest = 0;
-    for (const o of objects) {
+    for (const o of listed.objects) {
       const t = o.uploaded instanceof Date ? o.uploaded.getTime() : Number(o.uploaded);
       if (Number.isFinite(t) && t > latest) latest = t;
     }
@@ -437,16 +465,20 @@ async function putCategory(method, headers, body, env, name) {
       // 常规保存:主数据已成功,备份失败只能如实上报,不能回滚
       const b = await writeBackup(env, name, oldBytes);
       backup = b.ok ? 'ok' : 'failed';
+      if (b.ok) await rotateBackups(env, b);
     }
   }
+  // 先备份后 CAS 的路径:现在才确认主数据已提交,可以安全轮换旧备份
+  if (preBackup?.ok) await rotateBackups(env, preBackup);
   return json({ ok: true, etag: res.etag, backup });
 }
 
 /** 在同一库内找「与 name 仅大小写/Unicode 兼容等价、但键名不同」的既有分类。
- *  找到返回那个既有名字(供报错提示),否则返回 null。 */
+ *  找到返回那个既有名字(供报错提示),否则返回 null。
+ *  清单超过安全上限时必须报错,不能只查前 50 页就放行重名。 */
 async function findCatNameConflict(env, name) {
   const fold = catNameFold(name);
-  const objects = await listAll(env.VAULT, CAT_PREFIX);
+  const objects = requireCompleteList(CAT_PREFIX, await listAll(env.VAULT, CAT_PREFIX));
   for (const o of objects) {
     /* ★ 只认本应用的键(2026-10-17 审计 P2):桶里若有 cats/readme.txt 这类外来
      *   对象,盲切 slice(..., -4) 会得到一个根本不存在的「分类名」,它还会参与
@@ -492,6 +524,7 @@ async function deleteCategory(headers, env, name) {
     return fail(412, 'conflict', '分类刚被其他设备修改,请重新打开后再删除');
   }
   await env.VAULT.delete(r2key);
+  await rotateBackups(env, preBackup); // 只有删除成功后才轮换旧备份
   return empty();
 }
 
@@ -598,6 +631,7 @@ export async function handleApi(method, url, headers, body, env) {
           await discardBackup(env, preBackup); // 没替换任何版本 → 撤回这份「备份」
           return fail(412, 'conflict', 'vault.json 已被其他会话修改,请重新解锁');
         }
+        await rotateBackups(env, preBackup); // 只有 vault.json 确认写入后才轮换
         return json({ ok: true, etag: res.etag, backup: 'ok' });
       }
       // 建库:只允许创建一次
@@ -616,7 +650,7 @@ export async function handleApi(method, url, headers, body, env) {
   clearAuthFail(ip);
 
   if (resource === 'cats' && parts.length === 2 && method === 'GET') {
-    const objects = await listAll(env.VAULT, CAT_PREFIX);
+    const objects = requireCompleteList(CAT_PREFIX, await listAll(env.VAULT, CAT_PREFIX));
     /* ★ 先按后缀过滤再切(2026-10-17 审计 P2):盲切会把 cats/readme.txt 变成
      *   分类「readme」—— 点开 404、删也 404、刷新又回来,永远清不掉的幻影分类。 */
     const cats = objects.filter((o) => o.key.endsWith(CAT_SUFFIX)).map((o) => ({
@@ -653,7 +687,7 @@ export async function handleApi(method, url, headers, body, env) {
    * 只靠 GET /api/backups?key=名 不够 —— 分类名已经从清单里消失,前端根本不知道
    * 该拿哪个名字来问。这里一次性列出 backup/ 下所有合法分类目录,只回元信息。 */
   if (resource === 'backup-groups' && parts.length === 2 && method === 'GET') {
-    const objects = await listAll(env.VAULT, BACKUP_PREFIX);
+    const objects = requireCompleteList(BACKUP_PREFIX, await listAll(env.VAULT, BACKUP_PREFIX));
     const groups = new Map();
     for (const o of objects) {
       const rest = o.key.slice(BACKUP_PREFIX.length);
@@ -678,7 +712,7 @@ export async function handleApi(method, url, headers, body, env) {
     const name = validCatName(u.searchParams.get('key') ?? '');
     if (!name) return fail(400, 'bad-name', '分类名不合法');
     const prefix = `${BACKUP_PREFIX}${name}/`;
-    const objects = await listAll(env.VAULT, prefix);
+    const objects = requireCompleteList(prefix, await listAll(env.VAULT, prefix));
     const backups = objects
       .map((o) => ({ file: o.key.slice(prefix.length), size: o.size, uploaded: o.uploaded instanceof Date ? o.uploaded.getTime() : o.uploaded }))
       .filter((b) => {
@@ -705,7 +739,7 @@ export async function handleApi(method, url, headers, body, env) {
   }
 
   if (resource === 'blobs' && parts.length === 2 && method === 'GET') {
-    const objects = await listAll(env.VAULT, BLOB_PREFIX);
+    const objects = requireCompleteList(BLOB_PREFIX, await listAll(env.VAULT, BLOB_PREFIX));
     const blobs = objects.map((o) => ({
       name: o.key.slice(BLOB_PREFIX.length),
       size: o.size,
@@ -791,6 +825,11 @@ export async function handleApiRequest(request, env) {
     /* ★ 库损坏必须与普通 5xx 分开报(2026-10-17 审计 P2):客户端把 5xx 一律归为
      *   瞬时错误(网络抖动,下次照常重试),一份真坏掉的库只会让用户反复看到
      *   「请稍后重试」—— 等不到「该从备份恢复了」这句唯一有用的信息。 */
+    /* 超长清单必须明确失败,不能把前 50 页当全量交给导出/清理/重名检查。 */
+    if (e instanceof ListTruncatedError) {
+      console.error('[jmbiji] 清单截断:', e.message);
+      return errorResponse(507, 'list-truncated', e.message);
+    }
     if (e instanceof VaultCorruptError) {
       console.error('[jmbiji] vault.json 损坏:', e.message);
       return errorResponse(500, 'vault-corrupt', 'vault.json 已损坏,无法解锁。请从 R2 的 backup/ 目录恢复,或导入此前导出的备份');

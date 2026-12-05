@@ -33,6 +33,31 @@ function captureBase(data) {
   return base;
 }
 
+/** 限并发遍历:清理备份引用时可能有几百个对象,全并发会打爆连接。 */
+async function eachLimit(items, limit, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const item = items[i++];
+      await fn(item);
+    }
+  }));
+}
+
+/** 把一份分类数据里所有活引用(附件 + 版本快照)加进 refs。
+ *  当前分类与 backup/ 里的历史分类共用这套口径,避免两处漏字段。 */
+function collectDataRefs(data, refs) {
+  for (const note of data?.notes || []) {
+    for (const att of note.attachments || []) if (att?.file) refs.add(att.file);
+    for (const snap of note.snaps || []) if (snap?.file) refs.add(snap.file);
+  }
+  // 回收站里的笔记仍引用着图片:不数进去,恢复回来就是一排裂图
+  for (const note of data?.trash || []) {
+    for (const att of note.attachments || []) if (att?.file) refs.add(att.file);
+    for (const snap of note.snaps || []) if (snap?.file) refs.add(snap.file);
+  }
+}
+
 export class LibraryError extends Error {
   constructor(msg, code) { super(msg); this.name = 'LibraryError'; this.code = code; }
 }
@@ -55,12 +80,23 @@ export class Library {
     this.categories = new Map();
     /** 本地草稿子密钥(惰性派生;只在有未保存改动时才用到) */
     this._draftKeyPromise = null;
+    /** destroy() 之后所有异步链一律不得再读写会话/网络(锁屏后尤其重要) */
+    this.destroyed = false;
+    /** 孤儿清理期间禁止保存/重入:清点面必须是一份不动的快照 */
+    this.cleanupRunning = false;
+  }
+
+  /** 会话已结束就抛错,避免锁屏后旧异步链继续用全局 token 操作新会话。 */
+  _assertAlive() {
+    if (this.destroyed) throw new LibraryError('会话已结束', 'destroyed');
   }
 
   /* ============ 扫描 ============ */
 
   async rescan() {
+    this._assertAlive();
     const list = await API.listCats();
+    this._assertAlive();
     const next = new Map();
     for (const { name, size } of list) {
       const prev = this.categories.get(name);
@@ -75,6 +111,7 @@ export class Library {
         transient: prev ? prev.transient : null,
       });
     }
+    this._assertAlive();
     this.categories = next;
     return list;
   }
@@ -124,7 +161,9 @@ export class Library {
    * @returns {Promise<boolean>} 是否成功刷新
    */
   async refreshVaultMeta() {
+    this._assertAlive();
     const fresh = await API.fetchVault();
+    this._assertAlive();
     if (fresh.status !== 200) return false;
     this.vaultJson = fresh.json;
     this.vaultEtag = fresh.etag;
@@ -139,6 +178,7 @@ export class Library {
    * @returns {Promise<boolean>} 是否真的写了一次云端
    */
   async updateVaultMeta(mutate) {
+    this._assertAlive();
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const before = JSON.stringify(this.vaultJson);
       const json = JSON.parse(before);
@@ -147,12 +187,14 @@ export class Library {
       if (after === before) return false;
       try {
         const etag = await API.putVaultJson(after, this.vaultEtag);
+        this._assertAlive();
         this.vaultJson = json;
         this.vaultEtag = etag;
         return true;
       } catch (e) {
         if (e?.status === 412 && attempt === 0) {
           const fresh = await API.fetchVault();
+          this._assertAlive();
           if (fresh.status !== 200) throw e;
           this.vaultJson = fresh.json; // 基于最新内容重放;下次循环的 before 自然取到新值
           this.vaultEtag = fresh.etag;
@@ -222,6 +264,7 @@ export class Library {
    * @returns {Promise<boolean>} 是否真的写了一次云端(端点/跨置顶分区/冲突 → false)
    */
   async moveCat(name, dir) {
+    this._assertAlive();
     const patch = F.catMovePatch([...this.categories.keys()], (n) => this.catMetaOf(n), name, dir);
     if (!patch) return false;                // 端点 / 跨置顶分区 → 不动(与笔记 moveNote 同规矩)
     const json = JSON.parse(JSON.stringify(this.vaultJson));
@@ -259,14 +302,18 @@ export class Library {
    *   过期对象,改动它不会进库。跨 force 的读写一律重新 loadCategory 取。
    */
   async loadCategory(name, opt = {}) {
+    this._assertAlive();
     const cat = this.categories.get(name);
     if (!cat) throw new LibraryError(`分类不存在:${name}`, 'missing');
     if (cat.data && !opt.force) return cat.data;
     if (opt.force) { cat.error = null; cat.transient = null; }
     try {
       const got = await API.getCat(name);
+      this._assertAlive();
       if (!got) { cat.error = '服务器上已不存在'; throw new LibraryError(`分类「${name}」已不存在`, 'missing'); }
-      cat.data = await V.decryptCategory(this.keys.contentKey, got.bytes);
+      const data = await V.decryptCategory(this.keys.contentKey, got.bytes);
+      this._assertAlive();
+      cat.data = data;
       cat.lastSeenEtag = got.etag;
       cat.base = captureBase(cat.data);
       cat.error = null;
@@ -306,6 +353,7 @@ export class Library {
    * 而全并发会挤爆连接 —— 实测 40 分类 6.2s → 1.1s(5.7×)。
    */
   async loadAllCategories(opt = {}) {
+    this._assertAlive();
     const names = [...this.categories.keys()];
     let i = 0;
     await Promise.all(Array.from({ length: Math.min(4, names.length) }, async () => {
@@ -318,6 +366,7 @@ export class Library {
         }
       }
     }));
+    this._assertAlive();
   }
 
   /* ============ 分类:写 ============ */
@@ -331,6 +380,10 @@ export class Library {
    *   备份失败会抛 ApiError(503 backup-failed),调用方不得当成保存成功。
    */
   async saveCategory(name, opt = {}) {
+    this._assertAlive();
+    if (this.cleanupRunning) {
+      throw new LibraryError('正在清点未引用图片,本次保存已延后;清理结束后会自动保存', 'cleanup-busy');
+    }
     const cat = this.categories.get(name);
     if (!cat || !cat.data) {
       // 没有可保存的内存数据(如冲突后选「以云端版本为准」,data 已置 null)。
@@ -343,13 +396,17 @@ export class Library {
     let etag = cat.lastSeenEtag;
     if (opt.force || !etag) {
       const cur = await API.getCat(name);
+      this._assertAlive();
       if (!cur) return { conflict: true };
       etag = cur.etag;
     }
 
     // 保存前给「改动过的那几篇」留档上一版正文(没改动的篇目零加密开销,
     // 首存零上传 —— 见 snapshotPrev 的注释)
-    for (const note of cat.data.notes) await this.snapshotPrev(note);
+    for (const note of cat.data.notes) {
+      this._assertAlive();
+      await this.snapshotPrev(note);
+    }
 
     /* ★ 基线必须在**发起网络写之前**取:encryptCategory 的 JSON.stringify 是同步的,
      *   但 gzip/PUT 是异步的;这段时间用户继续打字会改 cat.data。若成功后再
@@ -357,7 +414,9 @@ export class Library {
      *   下一次冲突合并会误判。 */
     const baseAtSave = captureBase(cat.data);
     const outBytes = await V.encryptCategory(this.keys.contentKey, cat.data);
+    this._assertAlive();
     const res = await API.putCat(name, outBytes, { etag, backupRequired: opt.backupRequired === true });
+    this._assertAlive();
     // ★ conflict 此前全项目**从未被置 true**(2026-10-06 审计):侧栏那个
       // 「疑似同步冲突」警示因此是死分支。现在 412 时置位、成功时清零。
     if (res.status === 412) { cat.conflict = true; return { conflict: true }; }
@@ -441,7 +500,14 @@ export class Library {
     if (!dst.data) throw new LibraryError(`分类「${name}」当前无法读取`, 'stale');
     const list = Array.isArray(notes) ? notes.filter((n) => n && typeof n === 'object') : [];
     const have = new Set(dst.data.notes.map((n) => n.id));
-    const fresh = list.filter((n) => !have.has(n.id));
+    const fresh = [];
+    for (const n of list) {
+      // 本批内部重复也要挡住:只拿 for 循环后的 have 过滤,同批两个相同 id
+      // 会一起通过,保存成两篇「幽灵副本」。
+      if (typeof n.id !== 'string' || !n.id || have.has(n.id)) continue;
+      have.add(n.id);
+      fresh.push(n);
+    }
     const dup = list.length - fresh.length;
     if (!fresh.length) return { added: 0, dup, skipped: true };
     const before = dst.data.notes.length;
@@ -463,6 +529,37 @@ export class Library {
       }
     }
     return { ...(res ?? { skipped: true }), added: fresh.length, dup };
+  }
+
+  /**
+   * 从分类里移除一篇并立即落盘(跨分类移动的第二阶段/回滚用)。
+   * 与 appendNoteToCategory 共用同一条纪律:内存先改、失败回滚,绝不留下
+   * 「以为移除了」的假象。笔记本来就不存在时返回 missing,不写网络。
+   */
+  async removeNoteFromCategory(name, noteId) {
+    this._assertAlive();
+    const cat = this.categories.get(name);
+    if (!cat) throw new LibraryError(`分类不存在:${name}`, 'missing');
+    await this.loadCategory(name);
+    this._assertAlive();
+    if (!cat.data) throw new LibraryError(`分类「${name}」当前无法读取`, 'stale');
+    const idx = cat.data.notes.findIndex((n) => n.id === noteId);
+    if (idx < 0) return { ok: true, missing: true };
+    const [removed] = cat.data.notes.splice(idx, 1);
+    try {
+      const res = await this.saveCategory(name);
+      if (!res?.ok) {
+        cat.data.notes.splice(idx, 0, removed);
+        throw new LibraryError(
+          res?.conflict ? `分类「${name}」刚被其他设备修改` : `分类「${name}」当前不可写入`,
+          res?.conflict ? 'conflict' : 'stale',
+        );
+      }
+    } catch (e) {
+      if (!cat.data.notes.some((n) => n.id === noteId)) cat.data.notes.splice(idx, 0, removed);
+      throw e;
+    }
+    return { ok: true, missing: false };
   }
 
   /**
@@ -525,6 +622,7 @@ export class Library {
    * @returns {Promise<string>} 实际创建的新分类名
    */
   async restoreCategoryFromBackup(sourceName, file, rawTargetName) {
+    this._assertAlive();
     const name = F.sanitizeCategoryName(rawTargetName);
     if (!name) throw new LibraryError('分类名不能为空(或只含非法字符)', 'bad-name');
     if (this.categories.has(name)) throw new LibraryError(`分类「${name}」已存在`, 'dup');
@@ -532,6 +630,7 @@ export class Library {
     if (collision) throw new LibraryError(`与既有分类「${collision}」仅大小写不同,会撞名`, 'case-collision');
 
     const bytes = await API.getBackup(sourceName, file);
+    this._assertAlive();
     if (!bytes) throw new LibraryError('备份已不存在(可能已按保留策略轮换掉),请刷新清单', 'missing');
     let data;
     try {
@@ -541,11 +640,13 @@ export class Library {
       // 不要把半截分类写进服务器 —— 那会得到一个永远打不开的分类。
       throw new LibraryError('这份备份解不开:它不属于当前库,或钥匙不匹配', 'bad-key');
     }
+    this._assertAlive();
     if (!data || !Array.isArray(data.notes)) {
       throw new LibraryError('备份解开的分类结构不合法', 'bad-backup');
     }
 
     const res = await API.putCat(name, bytes, { createOnly: true });
+    this._assertAlive();
     if (res.status === 409) throw new LibraryError(`分类「${name}」已存在(服务器)`, 'dup');
     if (res.status !== 201) throw new LibraryError(`恢复失败(HTTP ${res.status})`, 'restore');
 
@@ -563,6 +664,7 @@ export class Library {
    * 先建新、后删旧:中途失败最多留下两份,不丢数据。
    */
   async renameCategory(oldName, rawNewName) {
+    this._assertAlive();
     const cat = this.categories.get(oldName);
     if (!cat) throw new LibraryError(`分类不存在:${oldName}`, 'missing');
 
@@ -574,15 +676,34 @@ export class Library {
     if (collision) throw new LibraryError(`与既有分类「${collision}」仅大小写不同,会撞名`, 'case-collision');
 
     const got = await API.getCat(oldName);
+    this._assertAlive();
     if (!got) throw new LibraryError(`分类「${oldName}」已不存在`, 'missing');
 
     const res = await API.putCat(newName, got.bytes, { createOnly: true });
+    this._assertAlive();
     if (res.status === 409) throw new LibraryError(`分类「${newName}」已存在(服务器)`, 'dup');
     if (res.status !== 201) throw new LibraryError(`重命名失败(HTTP ${res.status})`, 'rename');
 
     // 删除半程必须带条件:got.etag 是刚才 get 到的服务器当前版本 ——
     // 不带 etag 是无条件删,并发设备刚保存的新版会被静默删掉(与 deleteCategory 同理)
-    await API.deleteCat(oldName, got.etag);
+    try {
+      await API.deleteCat(oldName, got.etag);
+    } catch (e) {
+      /* 先建新、后删旧失败:尝试把刚建的新副本撤回,避免用户看到「改名失败」
+       * 刷新后却多出一个副本。撤回也失败时如实说明两份都在,不谎报成功。 */
+      let rolledBack = false;
+      try {
+        await API.deleteCat(newName, res.etag);
+        rolledBack = true;
+      } catch { /* 新副本也被并发改过/删不掉:保留两份,下面如实报 */ }
+      throw new LibraryError(
+        rolledBack
+          ? `重命名失败:旧分类未能删除(${e?.message || e});刚建的新副本已撤回,原分类未变`
+          : `重命名未完成:旧分类与新副本都还在(${e?.message || e}),请刷新后手动确认`,
+        'rename-partial',
+      );
+    }
+    this._assertAlive();
     this.categories.delete(oldName);
     this.categories.set(newName, {
       data: cat.data,
@@ -610,6 +731,7 @@ export class Library {
   }
 
   async deleteCategory(name) {
+    this._assertAlive();
     const cat = this.categories.get(name);
     if (!cat) throw new LibraryError(`分类不存在:${name}`, 'missing');
     // 条件删除:带上本地见过的 etag。没打开过的分类没有 etag,先拉一次 ——
@@ -623,11 +745,13 @@ export class Library {
       } catch (e) {
         throw new LibraryError(`无法读取「${name}」的当前版本,未执行删除:${e?.message || e}`, 'stale');
       }
+      this._assertAlive();
     }
     if (!cat.lastSeenEtag) {
       throw new LibraryError(`未取到「${name}」的版本号,未执行删除(请刷新后重试)`, 'stale');
     }
     await API.deleteCat(name, cat.lastSeenEtag); // 服务器删除前自动备份;412 = 刚被其他设备改过,上层如实提示
+    this._assertAlive();
     this.categories.delete(name);
     // 残留的分类元信息(置顶 / 篇数)顺手清掉;失败无害(名字已不在清单里,永不显示)
     // —— 必须整条删、不能只清 pin:否则篇数会跟着同名分类「复活」
@@ -646,6 +770,7 @@ export class Library {
 
   /** 把当前内存数据加密写进 IndexedDB。保存成功/删除分类后应 discardDraft。 */
   async persistDraft(name) {
+    this._assertAlive();
     const cat = this.categories.get(name);
     if (!cat?.data || !Drafts.draftsAvailable()) return false;
     try {
@@ -789,7 +914,7 @@ export class Library {
       const file = await V.blobFileNameFor(this.keys.filenameKey, bytes, 'snap.md');
       const snaps = Array.isArray(note.snaps) ? note.snaps : [];
       const next = F.pushSnap(snaps, { file, ts: Date.now() }, { anchor: opt.anchor === true });
-      if (next === snaps) return false; // 同内容去重:无新条目
+      if (next === snaps) return true; // 同内容已在历史里:无需再传,视为已归档
       await API.putBlob(file, await V.encryptBlob(this.keys.attachKey, bytes));
       note.snaps = next;
       return true;
@@ -820,11 +945,18 @@ export class Library {
    *   首存为 0 次上传,稳态为「改动篇数次」上传 + 0 次额外哈希。
    */
   async snapshotPrev(note, opt = {}) {
+    this._assertAlive();
     const current = typeof note?.content === 'string' ? note.content : '';
     const prev = lastSavedContent.get(note);
-    lastSavedContent.set(note, current); // 先记下本次,下一轮比的是它
-    if (prev === undefined || prev === current || !prev) return false; // 首次 / 没改过 / 原为空
-    return this.snapshotContent(note, prev, opt);
+    if (prev === undefined || prev === current || !prev) {
+      lastSavedContent.set(note, current); // 无需快照:这次就是下次比较的基线
+      return false;
+    }
+    // ★ 只有快照真的成功才推进记忆位。此前先把 current 写进去,上传失败后
+    //   下一轮 prev 已等于 current,上一版永远不会补档(断网/401/5xx 时静默丢历史)。
+    const saved = await this.snapshotContent(note, prev, opt);
+    if (saved) lastSavedContent.set(note, current);
+    return saved;
   }
 
   /** 读一个历史版本的正文(blob 名来自 note.snaps) */
@@ -864,13 +996,13 @@ export class Library {
   }
 
   /**
-   * 手动清理:解密全部分类,收集引用,删除未被任何笔记引用的 blob。
+   * 手动清理:解密全部分类与服务器历史版本,收集引用,删除未被任何笔记引用的 blob。
    *
    * ⚠️ 这是全应用**唯一一处不可恢复的删除** —— blobs 没有备份层
    * (DELETE /api/blob 直接删对象,不像分类那样先写 backup/),删掉就是删掉了。
    * 所以这里必须 fail closed:「清点不全」的每一种情况都宁可整次中止、一张不删。
    *
-   * 两个曾经踩空的口子(都会静默删掉正在被引用的图):
+   * 曾经踩空的口子(都会静默删掉正在被引用的图):
    *   1. 本机分类清单可能是**解锁时**拉的,别的设备此后新建的分类不在其中
    *      —— 只按本地清单清点,那些分类的图片全成了「孤儿」。故先 rescan。
    *   2. 某个分类读不出来(密文损坏,或一次瞬时 GET 失败)时,它的引用无从得知。
@@ -882,59 +1014,103 @@ export class Library {
    *   4. **重拉失败但内存里还留着旧明文**(2026-10-12 审计 P1):`!cat.data` 判不出
    *      这种情况,旧引用面照样进清点 → 误删。判据因此改成「本轮重拉是否成功」,
    *      失败分类一律记名并整次中止(见下方实现)。
+   *   5. **服务器备份里的历史分类也引用 blob**(2026-12-05 复审 P0):
+   *      只看当前分类,「从备份中心恢复旧分类」会得到裂图;而 blob 没有备份层。
+   *      因此 backup/ 下每份可读备份都必须计入引用,任何一份解不开就整次中止。
    *
    * 残余窗口:强制重拉到删除之间(秒级)别的设备若恰好新建分类并附图,仍可能误删。
    * 要更硬的保证得在服务端做标记-清扫或给新 blob 设冷却期,暂不引入。
+   * 本地自动保存与锁屏竞态由 cleanupRunning + destroyed 守卫,以及 UI 侧冻结保存处理。
    */
+  async _collectBackupRefs(refs) {
+    const groups = await API.listBackupGroups();
+    this._assertAlive();
+    const files = [];
+    await eachLimit(groups, 4, async (group) => {
+      if (group.name === 'vault') return; // backup/vault/ 是 vault.json 快照，不是分类密文
+      const backups = await API.listBackups(group.name);
+      this._assertAlive();
+      for (const b of backups) files.push({ name: group.name, file: b.file });
+    });
+    await eachLimit(files, 4, async ({ name, file }) => {
+      const bytes = await API.getBackup(name, file);
+      this._assertAlive();
+      if (!bytes) return; // 清单与读取之间刚好被轮换掉:它已不存在,无需再保护
+      let data;
+      try {
+        data = await V.decryptCategory(this.keys.contentKey, bytes);
+      } catch {
+        throw new LibraryError(
+          `备份「${name}/${file}」无法解密,无法确认它引用的图片;已中止清理,未删除任何图片`,
+          'unreadable-backup',
+        );
+      }
+      this._assertAlive();
+      collectDataRefs(data, refs);
+    });
+  }
+
   async cleanupOrphanBlobs() {
-    await this.rescan(); // ① 清单必须是新的:本机那份可能已经落后于别的设备
-    /* ② 全部**重新**解密,清点面必须是当下的库。
-     * ★ 必须按「这一轮重拉成了没有」判,而不是「内存里有没有数据」
-     *   (2026-10-12 全站审计 P1):rescan() 有意保留已解密明文,而
-     *   loadCategory(force) 失败时**不会**清掉那份旧明文 —— 于是 `!cat.data`
-     *   对「重拉失败、但有旧明文」的分类不成立,它会带着几小时前的引用面
-     *   进入清点:此后别的设备上传、当前确实被引用的图片会被判成孤儿删掉。
-     *   而 blobs 是全应用唯一没有备份层的东西(删掉不可恢复)。
-     *   所以这里自己驱动重拉并逐类记名,判据收紧为「本轮是否拿到了当下的数据」;
-     *   永久损坏与瞬时失败**一样**保守:记名 → 整次中止 → 一张不删。 */
-    const names = [...this.categories.keys()];
-    const unreadable = new Set();
-    let i = 0;
-    await Promise.all(Array.from({ length: Math.min(4, names.length) }, async () => {
-      while (i < names.length) {
-        const name = names[i++];
-        try { await this.loadCategory(name, { force: true }); } catch { unreadable.add(name); }
+    this._assertAlive();
+    if (this.cleanupRunning) throw new LibraryError('已有一次清理在进行中', 'cleanup-busy');
+    this.cleanupRunning = true;
+    try {
+      await this.rescan(); // ① 清单必须是新的:本机那份可能已经落后于别的设备
+      this._assertAlive();
+      /* ② 全部**重新**解密,清点面必须是当下的库。
+       * ★ 必须按「这一轮重拉成了没有」判,而不是「内存里有没有数据」
+       *   (2026-10-12 全站审计 P1):rescan() 有意保留已解密明文,而
+       *   loadCategory(force) 失败时**不会**清掉那份旧明文 —— 于是 `!cat.data`
+       *   对「重拉失败、但有旧明文」的分类不成立,它会带着几小时前的引用面
+       *   进入清点:此后别的设备上传、当前确实被引用的图片会被判成孤儿删掉。
+       *   而 blobs 是全应用唯一没有备份层的东西(删掉不可恢复)。
+       *   所以这里自己驱动重拉并逐类记名,判据收紧为「本轮是否拿到了当下的数据」;
+       *   永久损坏与瞬时失败**一样**保守:记名 → 整次中止 → 一张不删。 */
+      const names = [...this.categories.keys()];
+      const unreadable = new Set();
+      await eachLimit(names, 4, async (name) => {
+        try {
+          await this.loadCategory(name, { force: true });
+          this._assertAlive();
+        } catch (e) {
+          if (this.destroyed) throw e;
+          unreadable.add(name);
+        }
+      });
+      this._assertAlive();
+
+      const refs = new Set();
+      for (const [name, cat] of this.categories) {
+        if (unreadable.has(name) || !cat.data) continue;
+        collectDataRefs(cat.data, refs);
       }
-    }));
-    const refs = new Set();
-    for (const [name, cat] of this.categories) {
-      if (unreadable.has(name) || !cat.data) continue;
-      for (const note of cat.data.notes) {
-        for (const att of note.attachments) refs.add(att.file);
-        for (const s of (note.snaps || [])) refs.add(s.file); // 版本历史也是活的引用,清了就回不去
+      if (unreadable.size) {
+        const list = [...unreadable].sort();
+        throw new LibraryError(
+          `有 ${list.length} 个分类无法读取(${list.join('、')}),无法清点它们引用的图片;`
+          + '已中止清理,未删除任何图片。请先解决这些分类的读取问题再重试。',
+          'unreadable',
+        );
       }
-      // 回收站里的笔记仍引用着图片:不数进去,恢复回来就是一排裂图
-      for (const note of (cat.data.trash || [])) {
-        for (const att of (note.attachments || [])) refs.add(att.file);
-        for (const s of (note.snaps || [])) refs.add(s.file);
+
+      // ③ 服务器备份里的历史分类也必须计入,否则恢复旧备份会裂图
+      await this._collectBackupRefs(refs);
+      this._assertAlive();
+
+      const removed = [];
+      const blobs = await API.listBlobs();
+      this._assertAlive();
+      for (const name of blobs) {
+        this._assertAlive();
+        if (!refs.has(name)) {
+          await API.deleteBlob(name);
+          removed.push(name);
+        }
       }
+      return removed;
+    } finally {
+      this.cleanupRunning = false;
     }
-    if (unreadable.size) {
-      const list = [...unreadable].sort();
-      throw new LibraryError(
-        `有 ${list.length} 个分类无法读取(${list.join('、')}),无法清点它们引用的图片;`
-        + '已中止清理,未删除任何图片。请先解决这些分类的读取问题再重试。',
-        'unreadable',
-      );
-    }
-    const removed = [];
-    for (const name of await API.listBlobs()) {
-      if (!refs.has(name)) {
-        await API.deleteBlob(name);
-        removed.push(name);
-      }
-    }
-    return removed;
   }
 
   /* ============ 全库备份(导出 / 恢复) ============ */
@@ -1051,8 +1227,12 @@ export class Library {
     const current = await API.fetchVault();
     let vaultCreated = false;
     if (current.status === 200) {
-      const sameDek = !!current.json?.wrap?.wrappedDek
-        && current.json.wrap.wrappedDek === incoming.wrap.wrappedDek;
+      /* ★ 不能比 wrappedDek:改主密码会换盐、重新包裹**同一把 DEK**,
+       *   wrappedDek 必然变;verifier.ct 的随机 nonce、auth.hash 的 KEK 也会变。
+       *   唯一稳定的判据是「当前这把 DEK 能不能通过**备份包**的 verifier」。
+       *   查 current.json 是错的:它一定匹配当前库,永远判不出异库。 */
+      const sameDek = this.dek instanceof Uint8Array
+        && await V.dekMatchesVault(incoming, this.dek);
       if (!sameDek) {
         throw new LibraryError(
           '服务器上已有另一个库。把这份备份导进去会让钥匙与密文对不上(全是解不开的文件),已中止。'
@@ -1111,6 +1291,8 @@ export class Library {
 
   /** 释放密钥与明文(锁屏调用):丢弃整个实例即可,调用方置空引用 */
   destroy() {
+    this.destroyed = true;
+    this.cleanupRunning = false;
     this.keys = null;
     this.dek = null;
     this.vaultJson = null;

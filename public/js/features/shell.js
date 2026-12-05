@@ -300,27 +300,45 @@ function bindEvents(ctx) {
    *   承认的「秒级残余窗口」。
    *   与导出/恢复同一套口径:busy 状态 + 禁用按钮,结束用 refreshSaveStatus 收尾。 */
   $('btnCleanBlobs').addEventListener('click', async () => {
-    if (!ctx.store.get('lib')) return;
+    const lib = ctx.store.get('lib');
+    if (!lib) return;
     const yes = await ctx.modal({
       type: 'confirm', title: '清理未引用图片',
-      text: '将解密全部分类并删除没被任何笔记引用的图片文件。继续?',
+      text: '将解密全部分类与服务器历史备份,删除没被任何笔记引用的图片文件。继续?',
       okLabel: '开始清理',   // 别让这颗按钮写成「删除」:它不是删除操作
     });
     if (!yes) return;
+    if (ctx.store.get('lib') !== lib) return;
     const cleanBtn = $('btnCleanBlobs');
     cleanBtn.disabled = true;                  // 防重入:并发清理会放大秒级残余窗口
     ctx.setStatus('正在清理未引用图片…', 'busy');
     try {
-      const removed = await ctx.store.get('lib').cleanupOrphanBlobs();
+      // 清理的 force 重拉会用服务器版本覆盖 cat.data;若还有没保存成功的改动,
+      // 必须先让用户处理,否则清理一开始就把这些改动冲掉。
+      await ctx.saveAll();
+      if (ctx.store.get('lib') !== lib) return;
+      if (ctx.store.get('dirty').size > 0) {
+        ctx.toast('还有未保存的改动,已暂停清理;请先解决保存问题再重试', 'warn');
+        return;
+      }
+      // 冻结自动保存:清理清点期间不能再有新 blob 被写进引用面之外
+      ctx.store.set('cleanupBusy', true);
+      const removed = await lib.cleanupOrphanBlobs();
+      if (ctx.store.get('lib') !== lib) return;
       ctx.renderCategoryList(); // 清理前会重新拉一次清单,界面跟着对齐
       ctx.toast(removed.length ? `已清理 ${removed.length} 张未引用图片` : '没有需要清理的图片');
     } catch (e) {
       // 清理是 fail closed 的:读不全就一张不删。这条提示必须看得清、看得久,
       // 否则用户会以为「点过了就等于清干净了」。
-      ctx.toast(`清理已中止:${e.message}`, 'error');
+      if (ctx.store.get('lib') === lib) ctx.toast(`清理已中止:${e.message}`, 'error');
     } finally {
+      if (ctx.store.get('lib') === lib) {
+        ctx.store.set('cleanupBusy', false);
+        // 清理期间用户若继续编辑,补跑一轮保存;不阻塞 UI 收尾
+        if (ctx.store.get('dirty').size > 0) void ctx.saveAll();
+        ctx.refreshSaveStatus();   // 权威终态:把 busy 换回 已保存 / 有未保存更改
+      }
       cleanBtn.disabled = false;
-      ctx.refreshSaveStatus();   // 权威终态:把 busy 换回 已保存 / 有未保存更改
     }
   });
   $('btnExport').addEventListener('click', () => ctx.exportFullBackup());
@@ -561,7 +579,17 @@ function bindEvents(ctx) {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       Promise.resolve(ctx.lockNow({ confirmDiscard: false }))
-        .then((n) => n > 0 && ctx.toast(`已锁定 · ${n} 个分类的改动没能存上,已放弃(服务器上的是完整版本)`, 'warn'))
+        .then((res) => {
+          const dropped = typeof res === 'number' ? res : (Number(res?.dropped) || 0);
+          if (dropped <= 0) return;
+          const failed = typeof res === 'object' && res ? (Number(res.draftFailed) || 0) : 0;
+          ctx.toast(
+            failed > 0
+              ? `已锁定 · ${dropped} 个分类的改动没能存上,其中 ${failed} 个未能保存草稿`
+              : `已锁定 · ${dropped} 个分类的改动没能存上,已留加密草稿`,
+            'warn',
+          );
+        })
         .catch(() => { /* 锁定异常不该冒泡成 unhandledrejection(审计 P3) */ });
       return;   // 已接管:不再往下走,免得还去命中别的分支
     }
@@ -915,7 +943,8 @@ export async function purgeLocalCredentials(ctx) {
   let dropped = 0;
   let cachesCleared = false;
   try {
-    dropped = (await ctx.lockNow({ confirmDiscard: false })) || 0;
+    const res = await ctx.lockNow({ confirmDiscard: false });
+    dropped = typeof res === 'number' ? res : (Number(res?.dropped) || 0);
   } catch (e) {
     /* 锁定失败也把缓存尽力清掉:半清状态最糟,能清一样是一样。 */
     cachesCleared = await clearShellCaches();

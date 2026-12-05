@@ -384,6 +384,53 @@ test('快照成本:首存 0 次上传 / 改 1 篇 1 次 / 无改动 0 次', asyn
   }
 });
 
+test('快照:这一轮上传失败,下一轮必须补档上一版(不能把失败当已归档)', async () => {
+  freshEnv();
+  API.clearToken();
+  const { json, dek, authKeyHex } = await V.createVault('快照补档密码abc', ITER);
+  const created = await API.createVaultJson(JSON.stringify(json));
+  assert.equal(created.status, 201);
+  API.setToken(authKeyHex);
+  const lib = new Library(await V.deriveAllKeys(dek), json, dek, created.etag);
+  await lib.rescan();
+  await lib.createCategory('补档');
+  const cat = await lib.loadCategory('补档');
+  cat.notes.push({
+    id: 'n1', title: '一篇', content: '第一版', order: 1000,
+    createdAt: 1, updatedAt: 1, attachments: [],
+  });
+  assert.deepEqual(await lib.saveCategory('补档'), { ok: true }); // 首存只记基线,不传快照
+
+  const origPut = env.VAULT.put.bind(env.VAULT);
+  let failedOnce = false;
+  env.VAULT.put = async (key, ...rest) => {
+    if (!failedOnce && String(key).startsWith('blobs/')) {
+      failedOnce = true;
+      throw new Error('模拟快照上传失败');
+    }
+    return origPut(key, ...rest);
+  };
+  try {
+    cat.notes[0].content = '第二版';
+    // 快照失败是「增强项」,不会阻断正文保存;这里要证明的是它没有被记成已归档
+    assert.deepEqual(await lib.saveCategory('补档'), { ok: true });
+    assert.equal(failedOnce, true, '前提:第一次改版保存确实卡在快照上传');
+    assert.equal((cat.notes[0].snaps || []).length, 0,
+      '前提:这一轮的上一版快照没有传上去');
+  } finally {
+    env.VAULT.put = origPut;
+  }
+
+  // 不能在这里 force 重拉:那会把「上次保存的正文」基线重置成第二版,
+  // 掩盖的正是本用例要验证的补档路径。
+  assert.deepEqual(await lib.saveCategory('补档'), { ok: true });
+  const loaded = await lib.loadCategory('补档', { force: true });
+  assert.equal(loaded.notes[0].content, '第二版');
+  assert.equal(loaded.notes[0].snaps.length, 1, '★ 失败的那一轮不能把记忆位推进到第二版');
+  assert.equal(await lib.readSnapshot(loaded.notes[0].snaps[0].file), '第一版',
+    '★ 上一版必须补档成功,否则用户永远回不到第一次改动前的正文');
+});
+
 /* ★ 恢复历史时的故障注入:把「恢复前的正文」存档失败必须**中止恢复**
  * (2026-10-06 审计 P1:此前 anchor 存档失败被 snapshotContent 吞掉,恢复照做 ——
  *  「恢复前的正文」既没进历史也没上传,而 content 已被覆盖,那一版永久丢失,
@@ -686,6 +733,72 @@ test('全库备份:目标是另一个库时必须拒绝(否则得到一堆解不
   await libB.rescan();
   assert.deepEqual(libB.listCategories(), [], '拒绝导入不该在目标库里留下东西');
   assert.equal((await API.fetchVault()).json.wrap.wrappedDek, B.json.wrap.wrappedDek, '目标库的钥匙不该被换掉');
+});
+
+test('全库备份:改过主密码(DEK 不变)后仍能导入,不能被误判成异库', async () => {
+  freshEnv();
+  API.clearToken();
+
+  const PW = '改密前的密码abc';
+  const NEW_PW = '改密后的密码abc';
+  const A = await V.createVault(PW, ITER);
+  const created = await API.createVaultJson(JSON.stringify(A.json));
+  assert.equal(created.status, 201);
+  API.setToken(A.authKeyHex);
+  const libA = new Library(await V.deriveAllKeys(A.dek), A.json, A.dek, created.etag);
+  await libA.rescan();
+  await libA.createCategory('已有分类');
+  const zipOfA = (await libA.exportBackup()).bytes;
+
+  // 改主密码:盐 / wrappedDek / verifier / auth.hash 全变,但 DEK 不变
+  const before = await API.fetchVault();
+  const rewrapped = await V.rewrapVault(before.json, A.dek, NEW_PW);
+  const newEtag = await API.putVaultJson(JSON.stringify(rewrapped.json), before.etag);
+  API.setToken(rewrapped.authKeyHex);
+
+  const sameLib = new Library(await V.deriveAllKeys(A.dek), rewrapped.json, A.dek, newEtag);
+  await sameLib.rescan();
+  const out = await sameLib.importBackup(zipOfA);
+  assert.deepEqual(out.catsSkipped, ['已有分类'],
+    '同库导入应当只跳过已存在分类;若误判成异库会直接抛 foreign-vault');
+  assert.equal(out.failed.length, 0);
+});
+
+test('孤儿清理:服务器备份里的历史分类仍引用图片时,不得把图片删掉', async () => {
+  freshEnv();
+  API.clearToken();
+
+  const { json, dek, authKeyHex } = await V.createVault('备份引用清理密码abc', ITER);
+  const created = await API.createVaultJson(JSON.stringify(json));
+  assert.equal(created.status, 201);
+  API.setToken(authKeyHex);
+  const a = new Library(await V.deriveAllKeys(dek), json, dek, created.etag);
+  await a.rescan();
+  await a.createCategory('备份保护');
+
+  const img = new Uint8Array([137, 80, 78, 71, 9, 9, 9]);
+  const att = await a.addAttachment(img, '旧备份里的图.png');
+  const cat = await a.loadCategory('备份保护');
+  cat.notes.push({
+    id: 'n1', title: '带图旧版', content: '旧内容', order: 1000,
+    createdAt: 1, updatedAt: 1, attachments: [{ file: att.file, name: '旧备份里的图.png' }],
+  });
+  assert.deepEqual(await a.saveCategory('备份保护'), { ok: true });
+
+  // 强制把「带图旧版」写进 backup/,再覆盖成一篇没有图的新版
+  cat.notes[0].content = '新内容';
+  assert.deepEqual(await a.saveCategory('备份保护', { backupRequired: true }), { ok: true });
+  cat.notes = [];
+  assert.deepEqual(await a.saveCategory('备份保护'), { ok: true });
+
+  const backups = await API.listBackups('备份保护');
+  assert.ok(backups.length > 0, '前提:必须真的存在历史备份');
+
+  const removed = await a.cleanupOrphanBlobs();
+  assert.ok(!removed.includes(att.file),
+    '★ 旧备份恢复回来还要用这张图;只看当前分类会把它当孤儿删掉(blob 无备份层)');
+  assert.ok(await env.VAULT.head(`blobs/${att.file}`), '图片必须原样留在 R2');
+  assert.deepEqual(await a.readAttachment(att.file), img, '图片必须仍可读回原始字节');
 });
 
 test('全库备份:恢复时已存在的分类一律跳过,绝不覆盖', async () => {
