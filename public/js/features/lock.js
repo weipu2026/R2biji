@@ -67,6 +67,8 @@ export function showLock(ctx, mode) {
   const isSetup = mode === 'setup';
   $('pwConfirmField').hidden = !isSetup;
   $('pwBtn').textContent = isSetup ? '创建笔记库' : '解锁';
+  const importBtn = $('btnImportVault');
+  if (importBtn) importBtn.hidden = !isSetup; // 单把钥匙只能往「服务器还没有库」时导入
   const hint = $('pwHint');
   hint.hidden = !isSetup;
   hint.textContent = '';
@@ -179,14 +181,18 @@ export async function lockNow(ctx, { broadcast = true, confirmDiscard = true } =
     const yes = await ctx.modal({
       type: 'confirm', danger: true,
       title: '还有未保存的改动',
-      text: `${S.get('dirty').size} 个分类的改动尚未保存成功,锁定将放弃这些改动(服务器上的版本不受影响)。确定锁定吗?`,
+      text: `${S.get('dirty').size} 个分类的改动尚未保存成功。锁定会退出登录,但这些改动会以**加密草稿**留在这台设备上,下次解锁可以恢复(服务器上的版本不受影响)。确定锁定吗?`,
       /* ★ 主按钮不能是「删除」(2026-10-18 审计 H3):这颗按钮是 danger 样式,
        *   而 lock.js 是**唯一**用 danger:true 弹非删除确认框的地方 —— 文案沿用
        *   mkBtn 的默认值时会显示红色的「删除」,用户会以为锁定会删数据。 */
-      okLabel: '放弃并锁定',
+      okLabel: '锁定并保留草稿',
     });
     if (!yes) return;
   }
+  /* ★ 释放会话前把内存里的未保存改动加密落进 IndexedDB(2026-12-05 审计 P0-3):
+   *   此前 releaseSession 直接 clearAllDirty,「已放弃」只弹一句 toast,改动真的没了。
+   *   草稿写失败不阻断锁定(锁屏的安全优先级更高),但会在返回的 dropped 里如实计数。 */
+  try { await ctx.persistDraftsNow(); } catch { /* 草稿是增强项,不能挡住锁屏 */ }
   /* ★ 走到这里,还没存上的改动会被下面的 releaseSession → clearAllDirty 丢掉。
    *   把数量**回传给调用方**:没有确认框的入口(老板键 / 远端锁定)也得能如实告知,
    *   否则就是「静默丢数据」—— 恰是本项目反复修过的 P1 那一类(2026-10-11 加)。 */
@@ -230,7 +236,7 @@ export async function autoLock(ctx) {
     return;
   }
   if (dropped > 0) {
-    ctx.toast(`已自动锁屏 · ${dropped} 个分类的改动没能存上,已放弃(服务器上的是完整版本)`, 'warn');
+    ctx.toast(`已自动锁屏 · ${dropped} 个分类的改动未存上,已留加密草稿,解锁后可恢复(服务器上的是完整版本)`, 'warn');
   } else {
     ctx.toast('已自动锁屏', 'warn');
   }
@@ -251,7 +257,7 @@ export function rememberNow(ctx, dek, authKeyHex) {
   }
 }
 
-/** vault.json 备份:浏览器下载一份到本地(建库后 / 改密码后自动触发)。
+/** vault.json 备份:浏览器下载一份到本地(只在用户点击「下载」时调用)。
  *  ⚠️ 走 ctx.downloadBytes,不在这里内联建锚点(2026-10-12 全站审计):
  *    此前 ui.js / 本文件 / note.js 各有一份锚点实现,行为不一致(有的 append、有的不),
  *    「部分浏览器要求锚点在文档里才认 download」这条知识只在其中一份里写着。
@@ -259,9 +265,151 @@ export function rememberNow(ctx, dek, authKeyHex) {
 export function downloadVaultBackup(ctx, json) {
   ctx.downloadBytes(
     new TextEncoder().encode(JSON.stringify(json, null, 2)),
-    'vault.json',
+    F.vaultBackupFileName(),
     'application/json',
   );
+}
+
+/**
+ * 建库后 / 改主密码后,显式问一次要不要保存恢复钥匙。
+ *
+ * 不再静默自动下载:
+ *  · 自动下载会直接落进浏览器默认下载目录,用户容易长期留在那里,
+ *    而它是不受访问密钥门保护的离线爆破靶子;
+ *  · 下载发生在 await 之后,不是用户手势,Safari/iOS 可能直接拦截;
+ *  · 用户容易把「只有钥匙」误当成「全库备份」。
+ *
+ * 下载按钮在**点击事件本身**里触发 anchor,不经过 Promise 续体,移动端才认。
+ * 弹窗自带「关闭」= 稍后,设置面板里另有入口。
+ */
+export async function offerVaultBackup(ctx, json, reason = 'created') {
+  try {
+    const isPassword = reason === 'password';
+    await ctx.modal({
+      type: 'custom',
+      title: isPassword ? '保存新的恢复钥匙' : '保存恢复钥匙',
+      build(body, { choose }) {
+        const p = document.createElement('p');
+        p.className = 'modal-text';
+        p.textContent = isPassword
+          ? '主密码已修改。旧 vault.json 副本仍然有效:同一把数据钥匙只是换了外壳,'
+            + '拿到旧文件 + 旧密码仍能解开当前分类和附件。请销毁旧副本;'
+            + '若这次改密码是因为泄露,当前实现无法废止旧钥匙,需要轮换数据钥匙。'
+          : 'vault.json 是打开全库的钥匙,不是全库备份。它只含 KDF 参数与被包裹的数据钥匙,'
+            + '不含笔记和附件;桶丢了它救不了数据。下载后请立刻从浏览器下载目录移走,'
+            + '放到不会外泄的位置;真正兜底是「导出全库备份」。';
+        body.appendChild(p);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn primary block';
+        btn.textContent = '下载 vault.json';
+        btn.addEventListener('click', () => {
+          downloadVaultBackup(ctx, json); // 仍处于用户点击的调用栈
+          choose('saved');
+        });
+        body.appendChild(btn);
+
+        const later = document.createElement('p');
+        later.className = 'set-note';
+        later.textContent = '暂不下载可点下方「关闭」;之后在 设置 → 安全 → 恢复钥匙 里再下载。';
+        body.appendChild(later);
+      },
+    });
+  } catch {
+    // 提示层失败不能反过来把建库/改密码判成失败
+  }
+}
+
+/**
+ * 改主密码后刷新 Service Worker 里的 /api/vault 缓存。
+ *
+ * SW 只缓存 GET;PUT 成功后它手里的旧 vault.json 还在。若用户随后离线重载,
+ * boot 会读到旧 vault,旧主密码仍能解锁旧缓存里的分类 —— 改密码等于没改。
+ * 先清掉旧条目,再联网 GET 一次让 SW 重新缓存;GET 失败时宁可不留旧钥匙。
+ */
+export async function refreshVaultCache(ctx) {
+  try {
+    if (typeof caches !== 'undefined') {
+      for (const key of await caches.keys()) {
+        const cache = await caches.open(key);
+        await cache.delete('/api/vault');
+      }
+    }
+  } catch { /* Cache Storage 不可用:不影响在线改密码 */ }
+  try {
+    await ctx.api.fetchVault();
+  } catch { /* 网络抖动:旧缓存已清,等下次在线启动再补 */ }
+}
+
+/** 导入的 vault.json 只做结构校验;能否用主密码解开由下一步「解锁」回答。 */
+function looksLikeVaultJson(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
+  if (json.magic !== 'JMBIJI' || json.version !== 1) return false;
+  const kdf = json.kdf;
+  if (!kdf || kdf.name !== 'PBKDF2' || kdf.hash !== 'SHA-256') return false;
+  if (typeof kdf.salt !== 'string' || !Number.isFinite(kdf.iterations)) return false;
+  const wrap = json.wrap;
+  if (!wrap || wrap.alg !== 'AES-KW' || typeof wrap.wrappedDek !== 'string') return false;
+  const verifier = json.verifier;
+  if (!verifier || typeof verifier.nonce !== 'string' || typeof verifier.ct !== 'string') return false;
+  return !!json.auth && /^[0-9a-f]{64}$/i.test(String(json.auth.hash || ''));
+}
+
+/**
+ * 在「服务器上没有库」的建库态导入本地 vault.json。
+ * 只允许补空库,绝不覆盖已有库 —— 否则一把来路不明的钥匙会把正常库顶掉。
+ * @returns {Promise<boolean>} 是否成功导入并切到解锁态
+ */
+export async function importVaultFile(ctx, text) {
+  const $ = (id) => ctx.dom.byId(id);
+  const err = $('lockErr');
+  const say = (msg) => { err.textContent = msg; err.hidden = false; };
+  const fail = (msg) => { say(msg); return false; };
+  err.hidden = true;
+  if (new TextEncoder().encode(String(text ?? '')).length > 16 * 1024) {
+    return fail('vault.json 超过 16KB,不像是本应用的恢复钥匙');
+  }
+  let json;
+  try {
+    json = JSON.parse(String(text ?? ''));
+  } catch {
+    return fail('这个文件不是合法 JSON,请确认选的是 vault.json');
+  }
+  if (!looksLikeVaultJson(json)) {
+    return fail('这个文件不是本应用的 vault.json(魔数/KDF/密钥信封不完整)');
+  }
+  const yes = await ctx.modal({
+    type: 'confirm',
+    title: '导入恢复钥匙?',
+    text: '这会把 vault.json 写到服务器。只有服务器上还没有库时才会成功;'
+      + '已有库绝不会被覆盖。导入后仍要输入这把钥匙对应的主密码才能解密。'
+      + '注意:无法预先验证这把钥匙是否匹配桶里可能残留的分类,不确定时请改用全库备份包。',
+    okLabel: '导入并解锁',
+  });
+  if (!yes) return false;
+  try {
+    const current = await ctx.api.fetchVault({ timeoutMs: RELOAD_TIMEOUT_MS });
+    if (current.status !== 404) {
+      return fail('服务器上已经有一个库,单把 vault.json 不能覆盖它。'
+        + '请直接解锁;如果服务器上的库已损坏,请用全库备份包恢复。');
+    }
+    const res = await ctx.api.createVaultJson(JSON.stringify(json, null, 2));
+    if (res.status === 409) {
+      // 校验与写入之间被另一台设备抢先建库:拉取那一份并切解锁态,不覆盖
+      try { await ctx.reloadVault({ timeoutMs: RELOAD_TIMEOUT_MS }); } catch { /* 报下面这句 */ }
+      ctx.showLock('unlock');
+      return fail('服务器上刚被其他设备建了库,已切到解锁;请直接解锁');
+    }
+    if (res.status !== 201) throw new Error(`写入失败(HTTP ${res.status})`);
+    const status = await ctx.reloadVault({ timeoutMs: RELOAD_TIMEOUT_MS });
+    if (status !== 'ok') throw new Error('钥匙已写入,但库信息没能取回,请刷新重试');
+    ctx.showLock('unlock');
+    say('恢复钥匙已导入。请输入这把钥匙对应的主密码解锁');
+    return true;
+  } catch (e) {
+    return fail(`导入失败:${e?.message || e}`);
+  }
 }
 
 export async function doUnlock(ctx, password) {
@@ -367,9 +515,11 @@ export async function doCreateLibrary(ctx, password, password2) {
     S.set('vaultJson', json);
     await lib.rescan();
     rememberNow(ctx, dek, authKeyHex);
-    downloadVaultBackup(ctx, json);
-    ctx.toast('笔记库已创建。vault.json 备份已开始下载,请妥善保存(全库钥匙的唯一载体)');
     await ctx.enterApp();
+    /* 建库后不再静默下载:先问一次,用户点了才触发 anchor;顺带把
+     * /api/vault 重新缓存一份,离线打开时拿到的就是刚建的库。 */
+    await refreshVaultCache(ctx);
+    await offerVaultBackup(ctx, json, 'created');
   } catch (e) {
     /* ★ 同 doUnlock:失败也要收干净半成品会话(2026-10-17 审计 P2)。
      *   setToken 与 S.set('lib') 都在 await lib.rescan() 之前执行,

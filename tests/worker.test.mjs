@@ -460,7 +460,8 @@ test('备份滚动:同一分类反复覆盖,备份保留上限 10 份', async ()
     const cur = await call(env, 'GET', `/api/cat?key=${encodeURIComponent('日志')}`, { headers: h });
     const etag = cur.headers.get('etag');
     await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('日志')}`, {
-      body: new Uint8Array([i + 1]), headers: { ...h, 'if-match': etag },
+      body: new Uint8Array([i + 1]),
+      headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
     });
   }
   assert.equal(env.VAULT.backupCount('日志'), 10);
@@ -659,6 +660,7 @@ test('备份写失败不连累主保存:主数据 200、后续 CAS 正常(不再
     body: new Uint8Array([2]), headers: { ...auth(token), 'if-match': `"${etag1}"` },
   });
   assert.equal(res.status, 200, '主数据 CAS 已成功,备份失败绝不能把整个请求拖垮');
+  assert.equal((await res.json()).backup, 'failed', '★ 备份失败必须如实写进响应,不能只打一行日志');
 
   // 且客户端拿到新 etag 后能继续正常保存(以前这里会陷入 412 死循环)
   const etag2 = (await res.json()).etag;
@@ -830,4 +832,188 @@ test('★ 改主密码覆盖 vault.json 前必须留备份(P1-3)', async () => {
   });
   assert.equal(res2.status, 412);
   assert.equal(env.VAULT.backupCount('vault'), 1);
+});
+
+/* ---------- 2026-12-05 审计 P0-1/P0-2:备份真实性与恢复入口 ---------- */
+
+/** 把 R2 代理成「backup/ 前缀写入必炸」,其余照常 */
+function failingBackupEnv(env) {
+  const real = env.VAULT;
+  env.VAULT = {
+    map: real.map,
+    backupCount: real.backupCount.bind(real),
+    get: real.get.bind(real), head: real.head.bind(real), list: real.list.bind(real), delete: real.delete.bind(real),
+    put: async (k, b, o) => {
+      if (String(k).startsWith('backup/')) throw new Error('备份盘满');
+      return real.put(k, b, o);
+    },
+  };
+  return env;
+}
+
+async function createCat(env, token, name, byte = 0) {
+  const r = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent(name)}`, {
+    body: new Uint8Array([byte]), headers: { ...auth(token), 'if-none-match': '*' },
+  });
+  assert.equal(r.status, 201, `建分类 ${name} 应成功`);
+  return (await r.json()).etag;
+}
+
+test('备份节流:常规保存 10 分钟内只留 1 份,窗口过后才再备份', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  await createCat(env, token, '节流');
+  let etag = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('节流')}`, { headers: h })).headers.get('etag');
+
+  const r1 = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('节流')}`, {
+    body: new Uint8Array([1]), headers: { ...h, 'if-match': etag },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal((await r1.json()).backup, 'ok', '首次覆盖(当前无备份)应当备份');
+  etag = (await r1.json()).etag;
+
+  const r2 = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('节流')}`, {
+    body: new Uint8Array([2]), headers: { ...h, 'if-match': etag },
+  });
+  assert.equal((await r2.json()).backup, 'skipped', '窗口内不应重复备份');
+  etag = (await r2.json()).etag;
+  assert.equal(env.VAULT.backupCount('节流'), 1);
+
+  // 把已有备份的时间改老 11 分钟,模拟窗口过去
+  for (const [k, v] of [...env.VAULT.map]) {
+    if (k.startsWith('backup/节流/')) v.uploaded = new Date(Date.now() - 11 * 60 * 1000);
+  }
+  const r3 = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('节流')}`, {
+    body: new Uint8Array([3]), headers: { ...h, 'if-match': etag },
+  });
+  assert.equal((await r3.json()).backup, 'ok', '窗口过后必须再备份');
+  assert.equal(env.VAULT.backupCount('节流'), 2);
+});
+
+test('★ 强制覆盖:备份失败 → 503,主数据一个字节都不许变', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  await createCat(env, token, '强制');
+  const before = env.VAULT.map.get('cats/强制.enc').bytes.slice();
+  const etag = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('强制')}`, { headers: h })).headers.get('etag');
+
+  failingBackupEnv(env);
+  const res = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('强制')}`, {
+    body: new Uint8Array([9]), headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
+  });
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, 'backup-failed');
+  assert.deepEqual([...env.VAULT.map.get('cats/强制.enc').bytes], [...before], '备份失败时绝不能先覆盖');
+});
+
+test('★ 删除分类:备份失败 → 503,分类必须还在', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  await createCat(env, token, '保留');
+  const etag = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('保留')}`, { headers: h })).headers.get('etag');
+
+  failingBackupEnv(env);
+  const res = await call(env, 'DELETE', `/api/cat?key=${encodeURIComponent('保留')}`, {
+    headers: { ...h, 'if-match': etag },
+  });
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, 'backup-failed');
+  assert.ok(env.VAULT.map.has('cats/保留.enc'), '备份失败时绝不能先删');
+});
+
+test('★ 改主密码:备份失败 → 503,vault.json 保持原样', async () => {
+  const { env, token, json } = await setup();
+  const h = auth(token);
+  const before = env.VAULT.map.get('vault.json').bytes.slice();
+  const etag = (await call(env, 'GET', '/api/vault')).headers.get('etag');
+
+  failingBackupEnv(env);
+  const res = await call(env, 'PUT', '/api/vault', {
+    body: JSON.stringify({ ...json, touch: 'new' }), headers: { ...h, 'if-match': etag },
+  });
+  assert.equal(res.status, 503);
+  assert.deepEqual([...env.VAULT.map.get('vault.json').bytes], [...before]);
+});
+
+test('备份中心:分组清单鉴权、含已删除分类的 backup 目录', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  for (const name of ['甲', '乙']) {
+    const etag = await createCat(env, token, name, 1);
+    const r = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent(name)}`, {
+      body: new Uint8Array([2]), headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
+    });
+    assert.equal((await r.json()).backup, 'ok');
+  }
+  // 乙 被删除后仍应出现在备份中心(这正是「删完就找不到入口」的场景)
+  const etagB = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('乙')}`, { headers: h })).headers.get('etag');
+  assert.equal((await call(env, 'DELETE', `/api/cat?key=${encodeURIComponent('乙')}`, {
+    headers: { ...h, 'if-match': etagB },
+  })).status, 204);
+
+  assert.equal((await call(env, 'GET', '/api/backup-groups')).status, 401, '备份中心不能免鉴权');
+  const res = await call(env, 'GET', '/api/backup-groups', { headers: h });
+  assert.equal(res.status, 200);
+  const groups = (await res.json()).groups;
+  const byName = new Map(groups.map((g) => [g.name, g]));
+  assert.equal(byName.get('甲').count, 1);
+  assert.equal(byName.get('乙').count, 2, '删除前会再备份一份;已删除分类的备份目录必须仍可发现');
+  assert.ok(byName.get('甲').latest > 0);
+  assert.ok(!byName.has('vault'), 'vault 备份不是分类,不应混进分类备份中心');
+});
+
+test('备份读取:清单/下载都鉴权;文件必须属于该分类;可拿回被覆盖的旧版', async () => {  const { env, token } = await setup();
+  const h = auth(token);
+  await createCat(env, token, '历史', 7);
+  let etag = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('历史')}`, { headers: h })).headers.get('etag');
+
+  const r = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('历史')}`, {
+    body: new Uint8Array([8]), headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
+  });
+  assert.equal((await r.json()).backup, 'ok');
+  etag = (await r.json()).etag;
+
+  assert.equal((await call(env, 'GET', `/api/backups?key=${encodeURIComponent('历史')}`)).status, 401, '备份清单不能免鉴权');
+  const list = await call(env, 'GET', `/api/backups?key=${encodeURIComponent('历史')}`, { headers: h });
+  assert.equal(list.status, 200);
+  const backups = (await list.json()).backups;
+  assert.equal(backups.length, 1);
+  assert.match(backups[0].file, /^历史\.\d{13,}(-[0-9a-z]{2,8})?\.enc$/);
+
+  const dl = await call(env, 'GET', `/api/backup?key=${encodeURIComponent('历史')}&file=${encodeURIComponent(backups[0].file)}`, { headers: h });
+  assert.equal(dl.status, 200);
+  assert.deepEqual([...new Uint8Array(await dl.arrayBuffer())], [7], '拿回的必须是被覆盖的旧版');
+
+  // 文件名里的 base 必须与 key 一致,且不能路径穿越
+  const wrong = await call(env, 'GET', `/api/backup?key=${encodeURIComponent('历史')}&file=${encodeURIComponent('别的.1234567890123.enc')}`, { headers: h });
+  assert.equal(wrong.status, 400);
+  const traverse = await call(env, 'GET', `/api/backup?key=${encodeURIComponent('历史')}&file=${encodeURIComponent('../vault.json')}`, { headers: h });
+  assert.equal(traverse.status, 400);
+});
+
+test('★ 常规保存不再读旧包(写放大):只 head + put,不 get 分类对象', async () => {
+  const { env, token } = await setup();
+  const h = auth(token);
+  await createCat(env, token, '省内存');
+  let etag = (await call(env, 'GET', `/api/cat?key=${encodeURIComponent('省内存')}`, { headers: h })).headers.get('etag');
+  // 先强制备份一次,让后续常规保存落在「10 分钟窗口内」
+  const forced = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('省内存')}`, {
+    body: new Uint8Array([4]), headers: { ...h, 'if-match': etag, 'x-backup-required': '1' },
+  });
+  assert.equal((await forced.json()).backup, 'ok');
+  etag = (await forced.json()).etag;
+
+  const real = env.VAULT;
+  let gets = 0;
+  env.VAULT = {
+    get: async (k, o) => { if (k === 'cats/省内存.enc') gets += 1; return real.get(k, o); },
+    head: real.head.bind(real), put: real.put.bind(real), delete: real.delete.bind(real), list: real.list.bind(real),
+  };
+  gets = 0;
+  const res = await call(env, 'PUT', `/api/cat?key=${encodeURIComponent('省内存')}`, {
+    body: new Uint8Array([5]), headers: { ...h, 'if-match': etag },
+  });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).backup, 'skipped');
+  assert.equal(gets, 0, '窗口内常规保存不应把旧密文读进 isolate');
 });

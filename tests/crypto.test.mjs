@@ -6,6 +6,7 @@ import {
   deriveContentKey, deriveAttachKey, deriveFilenameKey, hmacBytes,
   makeVerifier, checkVerifier,
   seal, open, sealText, openText, parseHeader,
+  FORMAT_VERSION, FORMAT_VERSION_GZIP, canGzip, gzipBytes,
   bytesToB64, b64ToBytes, bytesToB64url, bytesEqual,
   CryptoError, FormatError, MAGIC,
   clampIterations, PBKDF2_ITERATIONS_DEFAULT, PBKDF2_ITERATIONS_MIN, PBKDF2_ITERATIONS_MAX,
@@ -135,4 +136,32 @@ test('HMAC 文件名:确定性且不泄露原文长度信息外的内容', async
   const m2 = bytesToB64url(await hmacBytes(fk, d1));
   assert.equal(m1, m2);
   assert.match(m1, /^[A-Za-z0-9_-]{43}$/);
+});
+
+test('v2(gzip):文件头版本=2,可解回原文;v1 老文件仍能打开', async () => {
+  assert.equal(canGzip(), true, 'Node ≥18 必须支持 CompressionStream,否则本项目的 v2 路径没被测到');
+  const key = await deriveContentKey(generateDekBytes());
+  const text = '重复内容'.repeat(500);
+  const v2 = await sealText(key, MAGIC.CATEGORY, text, { version: FORMAT_VERSION_GZIP });
+  assert.equal(v2[4], FORMAT_VERSION_GZIP);
+  assert.equal(await openText(key, MAGIC.CATEGORY, v2), text);
+
+  const v1 = await sealText(key, MAGIC.CATEGORY, text);
+  assert.equal(v1[4], FORMAT_VERSION);
+  assert.equal(await openText(key, MAGIC.CATEGORY, v1), text);
+
+  // v2 的密文应明显小于 v1(压缩生效),但认证仍覆盖文件头
+  assert.ok(v2.length < v1.length / 3, '高重复文本压缩后应显著变小');
+  const tampered = v2.slice();
+  tampered[4] = 3;
+  assert.throws(() => parseHeader(tampered, MAGIC.CATEGORY), FormatError);
+});
+
+test('v2 已压缩字节:seal(alreadyGzipped) 不二次压缩', async () => {
+  const key = await deriveContentKey(generateDekBytes());
+  const plain = new TextEncoder().encode('x'.repeat(1000));
+  const zipped = await gzipBytes(plain);
+  assert.ok(zipped && zipped.length < plain.length);
+  const file = await seal(key, MAGIC.CATEGORY, zipped, { version: FORMAT_VERSION_GZIP, alreadyGzipped: true });
+  assert.equal(await openText(key, MAGIC.CATEGORY, file), 'x'.repeat(1000));
 });

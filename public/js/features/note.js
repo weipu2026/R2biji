@@ -156,6 +156,14 @@ export function renderReadView(ctx) {
 
   $('readTitle').textContent = note.title || '无标题';
   $('readMeta').textContent = `更新于 ${ctx.fmtTime(note.updatedAt)}${note.attachments.length ? ` · ${note.attachments.length} 个附件` : ''}`;
+  const fav = $('btnFav');
+  if (fav) {
+    fav.textContent = note.fav ? '已收藏' : '收藏';
+    if (typeof fav.setAttribute === 'function') {
+      fav.setAttribute('aria-pressed', note.fav ? 'true' : 'false');
+    }
+  }
+  renderReadTags(ctx, note);
 
   const body = $('readBody');
   body.textContent = '';
@@ -177,6 +185,33 @@ export function renderReadView(ctx) {
   }
 
   renderReadAttachments(ctx, note);
+}
+
+function renderReadTags(ctx, note) {
+  const box = ctx.dom.byId('readTags');
+  if (!box) return;
+  box.textContent = '';
+  const tags = F.parseTags(note.tags);
+  box.hidden = tags.length === 0;
+  for (const tag of tags) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'tag-chip';
+    chip.textContent = `#${tag}`;
+    chip.title = `在全库中筛选「${tag}」`;
+    chip.addEventListener('click', () => ctx.openAllNotes({ tag }));
+    box.appendChild(chip);
+  }
+}
+
+/** 收藏 / 取消收藏:只改笔记对象里的一个布尔值,随分类一起加密保存。 */
+export function toggleFav(ctx) {
+  const note = ctx.activeNoteData();
+  if (!note) return;
+  note.fav = !note.fav;
+  ctx.markDirty(ctx.store.get('activeCat'));
+  ctx.renderReadView(ctx);
+  ctx.toast(note.fav ? '已收藏' : '已取消收藏');
 }
 
 function renderReadAttachments(ctx, note) {
@@ -356,6 +391,7 @@ export function enterEditMode(ctx) {
   $('emptyState').hidden = true;
   $('editView').hidden = false;
   $('editTitle').value = note.title;
+  $('editTags').value = F.parseTags(note.tags).join(' ');
   $('editBody').value = note.content;
   updateEditCount(ctx);
   renderEditAttachments(ctx, note);
@@ -369,9 +405,12 @@ export function collectEditChanges(ctx) {
   if (!note) return;
   const title = $('editTitle').value.trim() || '无标题';
   const content = $('editBody').value;
-  if (title !== note.title || content !== note.content) {
+  const tags = F.parseTags($('editTags').value);
+  const tagsChanged = !F.tagsEqual(tags, F.parseTags(note.tags));
+  if (title !== note.title || content !== note.content || tagsChanged) {
     note.title = title;
     note.content = content;
+    note.tags = tags;
     note.updatedAt = Date.now();
     ctx.markDirty(S.get('activeCat'));
   }

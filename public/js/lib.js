@@ -4,7 +4,7 @@
  * 保存纪律(DESIGN.md §8),每次保存必须走 saveCategory():
  *   1. CAS 条件写:PUT 带 If-Match(上次见到的 etag);
  *      服务器版本已变 → 412 → 上层弹冲突选择,绝不静默覆盖
- *   2. 备份:服务器在覆盖/删除前自动把旧版存入 backup/(每分类 10 份)
+ *   2. 备份:常规保存按 10 分钟窗口采样;删除/强制覆盖先备份、失败即中止
  *   3. 附件内容寻址:同一张图只存一份,写一次永不再动
  * ============================================================ */
 
@@ -12,6 +12,7 @@ import * as C from './crypto.js';
 import * as V from './vaultlib.js';
 import * as F from './format.js';
 import * as API from './api.js';
+import * as Drafts from './drafts.js';
 import { zipStore, readZipStore } from './zip.js';
 
 const td = new TextDecoder();
@@ -20,6 +21,17 @@ const td = new TextDecoder();
  *  保存路径靠它判断「这篇这次改没改」—— 只比字符串,不碰加密。
  *  见 Library.snapshotPrev 的注释。 */
 const lastSavedContent = new WeakMap();
+
+/** 记下「加载/上次保存时每篇的样子」:逐篇三方合并的基线。
+ *  内容只留指纹(不复制全文),几十 MB 的分类也只多几百 KB。
+ *  @returns {Map<string,{updatedAt:number|null,hash:string}>} */
+function captureBase(data) {
+  const base = new Map();
+  for (const note of data?.notes || []) {
+    base.set(note.id, { updatedAt: note.updatedAt ?? null, hash: F.noteFingerprint(note) });
+  }
+  return base;
+}
 
 export class LibraryError extends Error {
   constructor(msg, code) { super(msg); this.name = 'LibraryError'; this.code = code; }
@@ -41,6 +53,8 @@ export class Library {
      *  error     = **永久**错误(密文损坏 / 服务器上已不存在):侧栏标「无法解密」,不再反复重试
      *  transient = **瞬时**错误(网络不通 / 5xx / 超时):下次照常重试,只用于提示(2026-09-29 P2-7) */
     this.categories = new Map();
+    /** 本地草稿子密钥(惰性派生;只在有未保存改动时才用到) */
+    this._draftKeyPromise = null;
   }
 
   /* ============ 扫描 ============ */
@@ -53,6 +67,7 @@ export class Library {
       next.set(name, {
         data: prev ? prev.data : null,          // 已解密的保留在内存(锁屏时随实例一起丢弃)
         lastSeenEtag: prev ? prev.lastSeenEtag : null,
+        base: prev && prev.data ? (prev.base || captureBase(prev.data)) : null,
         size,
         conflict: false,
         error: prev ? prev.error : null,
@@ -253,6 +268,7 @@ export class Library {
       if (!got) { cat.error = '服务器上已不存在'; throw new LibraryError(`分类「${name}」已不存在`, 'missing'); }
       cat.data = await V.decryptCategory(this.keys.contentKey, got.bytes);
       cat.lastSeenEtag = got.etag;
+      cat.base = captureBase(cat.data);
       cat.error = null;
       cat.transient = null;
       /* 预置「上次已存正文」记忆位:解密出来的这一版就是**上一版**。
@@ -310,8 +326,9 @@ export class Library {
    * 保存一个分类(每次重新加密 → 全新 nonce)。
    * 返回 {ok:true} 或 {conflict:true}(服务器版本已变,拒绝覆盖)。
    * @param {string} name
-   * @param {{force?:boolean}} opt force=true 时以服务器当前版本为基线覆盖
-   *   (服务器仍会先把旧版存入 backup/,不丢数据)
+   * @param {{force?:boolean, backupRequired?:boolean}} opt force=true 时以服务器当前版本为基线覆盖
+   *   (服务器仍会先把旧版存入 backup/,不丢数据);backupRequired=true 要求服务端先备份后覆盖,
+   *   备份失败会抛 ApiError(503 backup-failed),调用方不得当成保存成功。
    */
   async saveCategory(name, opt = {}) {
     const cat = this.categories.get(name);
@@ -334,15 +351,26 @@ export class Library {
     // 首存零上传 —— 见 snapshotPrev 的注释)
     for (const note of cat.data.notes) await this.snapshotPrev(note);
 
+    /* ★ 基线必须在**发起网络写之前**取:encryptCategory 的 JSON.stringify 是同步的,
+     *   但 gzip/PUT 是异步的;这段时间用户继续打字会改 cat.data。若成功后再
+     *   captureBase(cat.data),就会把「还没上传的新改动」记成已同步基线,
+     *   下一次冲突合并会误判。 */
+    const baseAtSave = captureBase(cat.data);
     const outBytes = await V.encryptCategory(this.keys.contentKey, cat.data);
-    const res = await API.putCat(name, outBytes, { etag });
+    const res = await API.putCat(name, outBytes, { etag, backupRequired: opt.backupRequired === true });
     // ★ conflict 此前全项目**从未被置 true**(2026-10-06 审计):侧栏那个
       // 「疑似同步冲突」警示因此是死分支。现在 412 时置位、成功时清零。
     if (res.status === 412) { cat.conflict = true; return { conflict: true }; }
     if (res.status !== 200) throw new LibraryError(`保存失败(HTTP ${res.status})`, 'save');
     cat.conflict = false;
     cat.lastSeenEtag = res.etag;
-    return { ok: true };
+    // 成功落盘后这一版就是下次合并的基线
+    cat.base = baseAtSave;
+    /* backup 用**不可枚举**属性带回:调用方(r.backup)能读到,
+     * 但 `deepEqual({ok:true})` 的既有契约不被打破 —— 返回形状向后兼容。 */
+    const out = { ok: true };
+    Object.defineProperty(out, 'backup', { value: res.backup || 'skipped', enumerable: false });
+    return out;
   }
 
   /* ============ 分类:增删改 ============ */
@@ -474,7 +502,59 @@ export class Library {
     const res = await API.putCat(name, bytes, { createOnly: true });
     if (res.status === 409) throw new LibraryError(`分类「${name}」已存在(服务器)`, 'dup');
     if (res.status !== 201) throw new LibraryError(`创建失败(HTTP ${res.status})`, 'create');
-    this.categories.set(name, { data, lastSeenEtag: res.etag, size: bytes.length, conflict: false, error: null });
+    this.categories.set(name, {
+      data, lastSeenEtag: res.etag, size: bytes.length, conflict: false, error: null,
+      base: captureBase(data),
+    });
+    return name;
+  }
+
+  /** 所有分类的服务器备份分组(含已删除 / 改名前的旧目录)。 */
+  async listBackupGroups() {
+    return API.listBackupGroups();
+  }
+
+  /**
+   * 从服务器备份把一个分类恢复成**新分类**。
+   * 备份目录按分类名存放:分类改名后旧备份仍在旧名下,删除后目录也还在 ——
+   * 这个入口就是给「分类已从清单里消失」的场景用的。
+   * 只新建、不覆盖:目标名已存在时直接拒绝,绝不动现有分类。
+   * @param {string} sourceName 备份所属的旧分类名(URL 的 key)
+   * @param {string} file 备份文件名
+   * @param {string} rawTargetName 恢复成的新分类名
+   * @returns {Promise<string>} 实际创建的新分类名
+   */
+  async restoreCategoryFromBackup(sourceName, file, rawTargetName) {
+    const name = F.sanitizeCategoryName(rawTargetName);
+    if (!name) throw new LibraryError('分类名不能为空(或只含非法字符)', 'bad-name');
+    if (this.categories.has(name)) throw new LibraryError(`分类「${name}」已存在`, 'dup');
+    const collision = F.findCaseCollision([...this.categories.keys()], name);
+    if (collision) throw new LibraryError(`与既有分类「${collision}」仅大小写不同,会撞名`, 'case-collision');
+
+    const bytes = await API.getBackup(sourceName, file);
+    if (!bytes) throw new LibraryError('备份已不存在(可能已按保留策略轮换掉),请刷新清单', 'missing');
+    let data;
+    try {
+      data = await V.decryptCategory(this.keys.contentKey, bytes);
+    } catch {
+      // 备份存在但解不开:最常见是拿了另一个库的备份,或当前主密码/钥匙不匹配。
+      // 不要把半截分类写进服务器 —— 那会得到一个永远打不开的分类。
+      throw new LibraryError('这份备份解不开:它不属于当前库,或钥匙不匹配', 'bad-key');
+    }
+    if (!data || !Array.isArray(data.notes)) {
+      throw new LibraryError('备份解开的分类结构不合法', 'bad-backup');
+    }
+
+    const res = await API.putCat(name, bytes, { createOnly: true });
+    if (res.status === 409) throw new LibraryError(`分类「${name}」已存在(服务器)`, 'dup');
+    if (res.status !== 201) throw new LibraryError(`恢复失败(HTTP ${res.status})`, 'restore');
+
+    this.categories.set(name, {
+      data, lastSeenEtag: res.etag, size: bytes.length, conflict: false, error: null,
+      base: captureBase(data),
+    });
+    // 篇数元信息是侧栏徽章的数据源;写失败不影响分类本体,下次保存会再对齐。
+    try { await this.setCatCount(name, data.notes.length); } catch { /* 忽略 */ }
     return name;
   }
 
@@ -510,6 +590,7 @@ export class Library {
       size: got.bytes.length,
       conflict: false,
       error: null,
+      base: cat.base || (cat.data ? captureBase(cat.data) : null),
     });
     // 置顶等元信息跟着改名走;失败不影响改名本身(下次重命名会再对齐)
     if (this.vaultJson?.catMeta?.[oldName]) {
@@ -552,6 +633,100 @@ export class Library {
     // —— 必须整条删、不能只清 pin:否则篇数会跟着同名分类「复活」
     if (this.vaultJson?.catMeta?.[name]) {
       try { await this.setCatMeta(name, { pin: null, count: null, order: null }); } catch { /* 忽略 */ }
+    }
+  }
+
+  /* ============ 本地加密草稿 ============ */
+
+  /** 草稿专用子密钥(惰性派生一次) */
+  async draftKey() {
+    if (!this._draftKeyPromise) this._draftKeyPromise = C.deriveDraftKey(this.dek);
+    return this._draftKeyPromise;
+  }
+
+  /** 把当前内存数据加密写进 IndexedDB。保存成功/删除分类后应 discardDraft。 */
+  async persistDraft(name) {
+    const cat = this.categories.get(name);
+    if (!cat?.data || !Drafts.draftsAvailable()) return false;
+    try {
+      return await Drafts.saveDraft(await this.draftKey(), name, cat.data, {
+        etag: cat.lastSeenEtag || null,
+        base: cat.base ? [...cat.base] : null,
+      });
+    } catch (e) {
+      console.warn('persistDraft 失败(不影响云端保存):', e);
+      return false;
+    }
+  }
+
+  /** 读草稿并归一化;没有/解不开 → null */
+  async readDraft(name) {
+    try {
+      const d = await Drafts.loadDraft(await this.draftKey(), name);
+      if (!d) return null;
+      return { ...d, data: V.normalizeNoteData(d.data) };
+    } catch { return null; }
+  }
+
+  async listDrafts() { return Drafts.listDrafts(); }
+
+  async discardDraft(name) {
+    try { await Drafts.deleteDraft(name); } catch { /* 草稿清理是尽力而为 */ }
+  }
+
+  async clearDrafts() {
+    try { await Drafts.clearDrafts(); } catch { /* 同上 */ }
+  }
+
+  /* ============ 服务器备份(只读 + 恢复) ============ */
+
+  /** 当前分类在服务器上的备份清单(新→旧)。 */
+  async listBackups(name) {
+    return API.listBackups(name);
+  }
+
+  /**
+   * 用某份服务器备份覆盖当前分类。
+   * ★ 恢复也是「不可逆覆盖」:必须让服务端先把**当前版本**再备份一次,
+   *   且备份失败就中止 —— 否则「恢复旧版」本身会变成一次没有退路的破坏。
+   * 失败时把内存里的 data/etag 还原,不把界面留在「显示旧版但其实没存上」的状态。
+   * @returns {{ok:true, backup:'ok'}|{conflict:true}}
+   */
+  async restoreBackup(name, file) {
+    const cat = this.categories.get(name);
+    if (!cat) throw new LibraryError(`分类不存在:${name}`, 'missing');
+    const bytes = await API.getBackup(name, file);
+    if (!bytes) throw new LibraryError('备份已不存在(可能已按保留策略轮换掉),请刷新清单', 'missing');
+    const data = await V.decryptCategory(this.keys.contentKey, bytes);
+
+    // 没有内存数据时先取当前 etag,避免「恢复成功但基线是空的」
+    if (!cat.lastSeenEtag) {
+      const cur = await API.getCat(name);
+      if (!cur) throw new LibraryError(`分类「${name}」已不存在,无法恢复`, 'missing');
+      cat.lastSeenEtag = cur.etag;
+    }
+    const prevData = cat.data;
+    const prevEtag = cat.lastSeenEtag;
+    const prevBase = cat.base;
+    const prevConflict = cat.conflict;
+    cat.data = data;
+    try {
+      const r = await this.saveCategory(name, { backupRequired: true });
+      if (r.conflict) {
+        cat.data = prevData;
+        cat.lastSeenEtag = prevEtag;
+        cat.base = prevBase;
+        cat.conflict = prevConflict;
+        return { conflict: true };
+      }
+      return { ok: true, backup: r.backup || 'ok' };
+    } catch (e) {
+      // 服务端没写成(备份失败 / 网络 / 401):内存回到恢复前,别让界面假装成功
+      cat.data = prevData;
+      cat.lastSeenEtag = prevEtag;
+      cat.base = prevBase;
+      cat.conflict = prevConflict;
+      throw e;
     }
   }
 
@@ -939,6 +1114,7 @@ export class Library {
     this.keys = null;
     this.dek = null;
     this.vaultJson = null;
+    this._draftKeyPromise = null;
     this.categories.clear();
   }
 }

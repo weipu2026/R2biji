@@ -156,17 +156,25 @@ export async function getCat(name) {
 
 /**
  * 写分类。etag = 上次见到的版本(null 配 createOnly = 新建)。
- * @returns {{status:number, etag?:string}} 200/201 成功;409 已存在;412 冲突
+ * @param {{etag?:string|null, createOnly?:boolean, backupRequired?:boolean}} [opt]
+ *   backupRequired=true:要求服务端**先备份旧版、备份成功才覆盖**(删除/强制覆盖用);
+ *   备份失败服务端回 503 backup-failed,本函数按 ApiError 抛出,调用方不得当成保存成功。
+ * @returns {{status:number, etag?:string, backup?:'ok'|'failed'|'skipped'}} 200/201 成功;409 已存在;412 冲突
  */
-export async function putCat(name, bytes, { etag = null, createOnly = false } = {}) {
+export async function putCat(name, bytes, { etag = null, createOnly = false, backupRequired = false } = {}) {
   const headers = { 'content-type': 'application/octet-stream' };
   if (createOnly) headers['if-none-match'] = '*';
   else headers['if-match'] = `"${etag}"`;
+  if (backupRequired) headers['x-backup-required'] = '1';
   const res = await req(`/api/cat?key=${encodeURIComponent(name)}`, { method: 'PUT', body: bytes, headers });
   if (!res.ok && res.status !== 409 && res.status !== 412) throw await errFrom(res);
   const out = { status: res.status };
   if (res.ok) {
-    try { out.etag = (await res.json()).etag; } catch { out.etag = null; }
+    try {
+      const j = await res.json();
+      out.etag = j.etag || null;
+      out.backup = j.backup || 'skipped';
+    } catch { out.etag = null; out.backup = 'skipped'; }
   }
   return out;
 }
@@ -177,6 +185,28 @@ export async function deleteCat(name, etag = null) {
   if (etag) headers['if-match'] = `"${etag}"`;
   const res = await req(`/api/cat?key=${encodeURIComponent(name)}`, { method: 'DELETE', headers });
   if (!res.ok && res.status !== 404) throw await errFrom(res);
+}
+
+/** 分类的服务器备份清单(新→旧)。服务端只回文件名/大小/时间,内容需再 getBackup 取。 */
+export async function listBackups(name) {
+  const res = await req(`/api/backups?key=${encodeURIComponent(name)}`);
+  if (!res.ok) throw await errFrom(res);
+  return (await res.json()).backups;
+}
+
+/** 所有分类的备份分组(含已删除/改名前的旧目录)。只回元信息,不读密文。 */
+export async function listBackupGroups() {
+  const res = await req('/api/backup-groups');
+  if (!res.ok) throw await errFrom(res);
+  return (await res.json()).groups;
+}
+
+/** 取一份分类备份密文。file 必须是 listBackups 返回的原始文件名。 */
+export async function getBackup(name, file) {
+  const res = await req(`/api/backup?key=${encodeURIComponent(name)}&file=${encodeURIComponent(file)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw await errFrom(res);
+  return new Uint8Array(await res.arrayBuffer());
 }
 
 export async function listBlobs() {

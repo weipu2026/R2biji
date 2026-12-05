@@ -13,6 +13,7 @@ import {
   notePreview,
   mdFileToNote, MD_TITLE_MAX,
   trashDaysLeft, offlineBlobMessage, TRASH_DAYS,
+  vaultBackupFileName, parseTags, tagsEqual, TAGS_MAX,
 } from '../public/js/format.js';
 
 test('分类名清洗:非法字符 / 空白 / 限长', () => {
@@ -51,6 +52,24 @@ test('备份命名往返', () => {
   const withSuffix = backupFileName('攻略', 1727000000000, 'a1b2c3');
   assert.equal(withSuffix, '攻略.1727000000000-a1b2c3.enc');
   assert.deepEqual(parseBackupFileName(withSuffix), { base: '攻略', ts: 1727000000000, suffix: 'a1b2c3', name: withSuffix });
+});
+
+test('恢复钥匙文件名带本地时间,不再固定 vault.json', () => {
+  const d = new Date(2026, 11, 5, 9, 7, 0);
+  assert.equal(vaultBackupFileName(d), 'jmbiji-vault-20261205-0907.json');
+  assert.notEqual(vaultBackupFileName(new Date(2026, 11, 5, 9, 8, 0)), vaultBackupFileName(d));
+});
+
+test('标签解析:空格/中文逗号/顿号/井号,去重且限长', () => {
+  assert.deepEqual(parseTags('信用卡 机场、贵宾厅,信用卡'), ['信用卡', '机场', '贵宾厅']);
+  assert.deepEqual(parseTags('#攻略 #日本'), ['攻略', '日本']);
+  assert.deepEqual(parseTags('   '), []);
+  assert.deepEqual(parseTags(null), []);
+  assert.deepEqual(parseTags(['甲', '乙 甲']), ['甲', '乙']);
+  assert.equal(parseTags(Array.from({ length: 20 }, (_, i) => `t${i}`).join(' ')).length, TAGS_MAX);
+  assert.equal(parseTags('x'.repeat(50))[0].length, 16);
+  assert.ok(tagsEqual(['a', 'b'], ['a', 'b']));
+  assert.ok(!tagsEqual(['a'], ['a', 'b']));
 });
 
 test('备份轮换:保留最新 10 份,删其余', () => {

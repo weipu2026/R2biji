@@ -24,6 +24,7 @@
  * ============================================================ */
 
 import * as F from '../format.js';
+import { clearDrafts } from '../drafts.js';
 
 /* ================= 启动流程 ================= */
 
@@ -162,6 +163,26 @@ function bindEvents(ctx) {
   $('pwInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('pwBtn').click(); });
   $('pwConfirm').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('pwBtn').click(); });
 
+  /* 建库态唯一可用的「单把钥匙恢复」入口:只在服务器没有库时显示。
+   * 文件读取后把文本交给 lock.js 做结构校验与「绝不覆盖已有库」检查。
+   * 取不到控件时静默跳过 —— 旧版 HTML 被 SW 混着缓存时,不能让整页事件绑定挂掉。 */
+  const importBtn = $('btnImportVault');
+  const importInput = $('vaultImportInput');
+  if (importBtn && importInput) {
+    importBtn.addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', async () => {
+      const file = importInput.files && importInput.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        importInput.value = ''; // 允许再次选择同一个文件
+        await ctx.importVaultFile(text);
+      } catch (e) {
+        ctx.toast(`读取 vault.json 失败:${e?.message || e}`, 'error');
+      }
+    });
+  }
+
   $('btnLock').addEventListener('click', () => ctx.lockNow());
   /* 静态按钮图标统一注入:HTML 里不再放 emoji/Unicode 字符 */
   $('btnMenu').innerHTML = ICON.menu;
@@ -179,6 +200,7 @@ function bindEvents(ctx) {
   $('btnExport').innerHTML = ICON.download;
   $('btnImport').innerHTML = ICON.upload;
   $('btnCleanBlobs').innerHTML = ICON.broom;
+  $('btnCatBackups').innerHTML = ICON.history;
   $('btnDelCat').innerHTML = ICON.trash2;
   /* 编辑器工具条的「行内代码 / 列表行」:以前是 ‹› 与 ≡ 两个 Unicode 字形 ——
    * 字形随系统字体变、与描边图标体系不是一套质感,且违反「符号只走 SVG」的既定口径。
@@ -197,7 +219,9 @@ function bindEvents(ctx) {
     inp.focus();
   });
   $('btnAddCat').addEventListener('click', () => ctx.addCategory());
+  $('btnAllNotes').addEventListener('click', () => ctx.openAllNotes());
   $('btnRenameCat').addEventListener('click', () => ctx.renameCategory());
+  $('btnCatBackups').addEventListener('click', () => ctx.openBackups());
   $('btnDelCat').addEventListener('click', () => ctx.deleteCategory());
   $('btnAddNote').addEventListener('click', () => ctx.addNote());
   $('btnEdit').addEventListener('click', () => ctx.enterEditMode());
@@ -230,9 +254,11 @@ function bindEvents(ctx) {
     ctx.collectEditChanges();
     ctx.saveAll();
   });
+  $('btnRetrySave').addEventListener('click', () => { ctx.retrySaveNow(); });
   $('btnCopyAll').addEventListener('click', () => ctx.copyWholeNote());
   $('btnDelNote').addEventListener('click', () => ctx.deleteNote());
   $('btnHistory').addEventListener('click', () => ctx.openHistory());
+  $('btnFav').addEventListener('click', () => ctx.toggleFav());
   /* 等宽字体开关:偏好只存本浏览器(localStorage,非敏感),键名随 jmbiji.* 约定,
    * 存取失败(隐私模式)静默降级为仅本次会话生效 —— 与主题偏好同一套纪律。
    * 状态与写住在模块级(applyMono / setMono),设置面板共用同一份。 */
@@ -430,6 +456,7 @@ function bindEvents(ctx) {
   // 修改主密码:左下角图标排里的「钥」(HTML 侧定义,这里只绑事件)
   $('btnChangePw').addEventListener('click', () => ctx.changePassword());
   $('btnTrash').addEventListener('click', () => ctx.openTrash());
+  $('btnBackupCenter').addEventListener('click', () => ctx.openBackupCenter());
   $('btnExportMd').addEventListener('click', () => ctx.exportNoteMd());
   // 随机密码生成器(ed-tools 里的 pw 按钮,不走 wrap/prefix 委托)
   document.querySelector('#edTools [data-genpw]')?.addEventListener('click', () => ctx.openPwGenerator());
@@ -459,6 +486,7 @@ function bindEvents(ctx) {
   });
 
   $('editTitle').addEventListener('input', () => ctx.collectEditChanges());
+  $('editTags').addEventListener('input', () => ctx.collectEditChanges());
   $('editBody').addEventListener('input', () => ctx.collectEditChanges());
 
   let searchTimer = null;
@@ -561,7 +589,19 @@ function bindEvents(ctx) {
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && ctx.store.get('dirty').size > 0) ctx.saveAll();
+    if (!ctx.store.get('lib')) return;
+    if (document.hidden) {
+      if (ctx.store.get('dirty').size > 0) ctx.saveAll();
+    } else if (ctx.store.get('dirty').size > 0 && navigator.onLine !== false) {
+      /* 从后台回来、网络可能已恢复:提前叫醒失败的保存,不必等退避定时器 */
+      ctx.retrySaveNow();
+    }
+  });
+
+  /* 浏览器恢复联网 = 最可靠的重试信号。saveAll 自己也会退避重试,
+   * 但离线时故意不排定时器,所以这里必须叫醒一次。 */
+  window.addEventListener('online', () => {
+    if (ctx.store.get('lib') && ctx.store.get('dirty').size > 0) ctx.retrySaveNow();
   });
 
   window.addEventListener('beforeunload', (e) => {
@@ -842,6 +882,7 @@ export async function purgeLocalCredentials(ctx) {
   } catch (e) {
     /* 锁定失败也把缓存尽力清掉:半清状态最糟,能清一样是一样。 */
     cachesCleared = await clearShellCaches();
+    try { await clearDrafts(); } catch { /* 同上 */ }
     ctx.toast(`本机凭据已清除,但锁定失败(${e?.message || e});明文仍在屏幕上,请手动锁定`, 'error');
     return { dropped, cachesCleared };
   }
@@ -859,6 +900,10 @@ export async function purgeLocalCredentials(ctx) {
    *   已清);且下一轮 SW 缓存淘汰/再次「清除」即消失。要彻底干净,清完再
    *   手动清一次站点数据即可(浏览器设置 → 站点数据)。 */
   cachesCleared = await clearShellCaches();
+  /* 本地加密草稿也属于「本机凭据」的一部分:它虽加密,但留着就等于留了一份
+   * 可离线爆破的未保存正文。放在 lockNow 之后 —— 锁定流程可能刚为未保存改动
+   * 补写过草稿,先清会被它重新写回来。 */
+  try { await clearDrafts(); } catch { /* 清不掉只留下密文,不阻断退出 */ }
   if (!cachesCleared) {
     ctx.toast('已退出登录,但离线缓存没能清掉 —— 请关闭浏览器后清理本站点数据', 'warn');
   } else if (dropped > 0) {

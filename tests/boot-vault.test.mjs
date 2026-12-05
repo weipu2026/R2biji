@@ -21,7 +21,9 @@ import { Store } from '../public/js/store.js';
 import { ApiError } from '../public/js/api.js';
 import * as V from '../public/js/vaultlib.js';
 import { boot, loadVaultInfo } from '../public/js/features/shell.js';
-import { doUnlock, doCreateLibrary, showLock } from '../public/js/features/lock.js';
+import {
+  doUnlock, doCreateLibrary, showLock, importVaultFile, downloadVaultBackup, refreshVaultCache,
+} from '../public/js/features/lock.js';
 
 /** 结构上「像」一份库信息 —— 用于不需要真解密、只关心走哪条分支的用例 */
 const VAULT_OBJ = { magic: 'JMBIJI-vault', version: 1, kdf: { salt: 's' }, wrap: {}, verifier: {} };
@@ -87,6 +89,16 @@ function makeCtx(store, byId, { api, modal = async () => null, reloadVault, ...o
 }
 
 const errText = (byId) => byId('lockErr').textContent;
+
+/** 结构合法、不需要真解密的 vault.json(导入只做形状校验) */
+const IMPORTABLE = {
+  magic: 'JMBIJI',
+  version: 1,
+  kdf: { name: 'PBKDF2', hash: 'SHA-256', salt: 'c2FsdA==', iterations: 1_000_000 },
+  wrap: { alg: 'AES-KW', wrappedDek: 'd3JhcHBlZA==' },
+  verifier: { nonce: 'bm9uY2U=', ct: 'Y3Q=' },
+  auth: { hash: 'a'.repeat(64) },
+};
 
 test('★ boot:首包拉取失败时,错误如实可见 + 解锁表单可用(重试路径的前提)', async () => {
   await withDom(async (_c, byId) => {
@@ -333,4 +345,136 @@ test('loadVaultInfo:用户主动补拉时把更宽松的超时透传给 fetchVau
     assert.deepEqual(seenOpt, { timeoutMs: 20_000 },
       '★ 用户点过按钮 = 他愿意多等:补拉必须能用比启动探测更长的超时');
   });
+});
+
+test('★ 建库成功不再静默下载 vault.json(下载必须由弹窗里的用户点击触发)', async () => {
+  await withDom(async (_c, byId) => {
+    const store = new Store();
+    let downloads = 0;
+    const { ctx } = makeCtx(store, byId, {
+      modal: async () => null, // 用户直接关掉「保存恢复钥匙」弹窗
+      api: {
+        loadAccessKey: () => null, saveAccessKey: () => {}, setToken: () => {},
+        createVaultJson: async () => ({ status: 201, etag: 'e1' }),
+        fetchVault: async () => ({ status: 200, json: IMPORTABLE, etag: 'e1' }),
+      },
+      vault: {
+        createVault: async () => ({
+          json: IMPORTABLE,
+          dek: new Uint8Array(32),
+          authKeyHex: 'a'.repeat(64),
+        }),
+        deriveAllKeys: async () => ({}),
+      },
+      downloadBytes: () => { downloads += 1; },
+    });
+
+    await doCreateLibrary(ctx, 'Abcdef1234!xyz', 'Abcdef1234!xyz');
+
+    assert.equal(downloads, 0, '建库成功但用户没点「下载」时,不得自动落盘');
+  });
+});
+
+test('★ 导入 vault.json:服务器无库时写入并切到解锁态', async () => {
+  await withDom(async (_c, byId) => {
+    const store = new Store();
+    let created = 0;
+    let mode = null;
+    const ctx = {
+      store,
+      dom: { byId },
+      modal: async () => true,
+      api: {
+        fetchVault: async () => ({ status: 404 }),
+        createVaultJson: async (text) => {
+          created += 1;
+          assert.deepEqual(JSON.parse(text), IMPORTABLE, '上传的必须就是用户选的那份钥匙');
+          return { status: 201 };
+        },
+      },
+      reloadVault: async () => 'ok',
+      showLock: (m) => { mode = m; store.set('lockMode', m); },
+    };
+
+    const ok = await importVaultFile(ctx, JSON.stringify(IMPORTABLE));
+
+    assert.equal(ok, true);
+    assert.equal(created, 1);
+    assert.equal(mode, 'unlock', '导入成功后切到解锁态,让用户输这把钥匙的主密码');
+    assert.match(errText(byId), /已导入/);
+  });
+});
+
+test('★ 导入 vault.json:服务器已有库时绝不覆盖,并说清用全库包恢复', async () => {
+  await withDom(async (_c, byId) => {
+    const store = new Store();
+    let created = 0;
+    const ctx = {
+      store,
+      dom: { byId },
+      modal: async () => true,
+      api: {
+        fetchVault: async () => ({ status: 200, json: IMPORTABLE, etag: 'e' }),
+        createVaultJson: async () => { created += 1; return { status: 201 }; },
+      },
+      reloadVault: async () => 'ok',
+      showLock: () => {},
+    };
+
+    const ok = await importVaultFile(ctx, JSON.stringify(IMPORTABLE));
+
+    assert.equal(ok, false);
+    assert.equal(created, 0, '已有库时绝不能写入 —— 一把来路不明的钥匙会把正常库顶掉');
+    assert.match(errText(byId), /已经有一个库/);
+    assert.match(errText(byId), /全库备份包/);
+  });
+});
+
+test('导入 vault.json:结构不对时在弹确认框之前就拒掉', async () => {
+  await withDom(async (_c, byId) => {
+    const store = new Store();
+    let asked = 0;
+    const ctx = {
+      store,
+      dom: { byId },
+      modal: async () => { asked += 1; return true; },
+      api: { fetchVault: async () => ({ status: 404 }), createVaultJson: async () => ({ status: 201 }) },
+      reloadVault: async () => 'ok',
+      showLock: () => {},
+    };
+
+    assert.equal(await importVaultFile(ctx, '{"magic":"OTHER"}'), false);
+    assert.equal(asked, 0, '坏文件不应先让用户确认');
+    assert.match(errText(byId), /不是本应用的 vault.json/);
+  });
+});
+
+test('改主密码后清掉所有 Cache Storage 里的 /api/vault,再联网重新缓存', async () => {
+  const deleted = [];
+  const oldCaches = globalThis.caches;
+  globalThis.caches = {
+    keys: async () => ['jmbiji-v1', 'jmbiji-v2'],
+    open: async (key) => ({ delete: async (url) => { deleted.push(`${key}:${url}`); return true; } }),
+  };
+  try {
+    let fetched = 0;
+    await refreshVaultCache({
+      api: { fetchVault: async () => { fetched += 1; return { status: 200, json: IMPORTABLE, etag: 'e2' }; } },
+    });
+    assert.deepEqual(deleted.sort(), ['jmbiji-v1:/api/vault', 'jmbiji-v2:/api/vault']);
+    assert.equal(fetched, 1, '清完必须再 GET 一次,让 SW 重新缓存新钥匙');
+  } finally {
+    if (oldCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = oldCaches;
+  }
+});
+
+test('恢复钥匙下载文件名带日期,不再固定 vault.json', () => {
+  const seen = {};
+  downloadVaultBackup({
+    downloadBytes(bytes, name, mime) { seen.bytes = bytes; seen.name = name; seen.mime = mime; },
+  }, IMPORTABLE);
+  assert.match(seen.name, /^jmbiji-vault-\d{8}-\d{4}\.json$/);
+  assert.equal(seen.mime, 'application/json');
+  assert.match(new TextDecoder().decode(seen.bytes), /"magic": "JMBIJI"/);
 });

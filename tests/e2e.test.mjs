@@ -175,6 +175,42 @@ test('全生命周期:建库 → 写读 → 多端 CAS 冲突 → 改密码换�
   assert.equal((await API.listBlobs()).length, 0, 'notes 已清空:图片与版本快照全部失去引用,桶应被清空');
 });
 
+test('★ 备份中心:分类删除后仍能从 backup/ 找回并恢复为新分类', async () => {
+  freshEnv();
+  API.clearToken();
+  const { json, dek, authKeyHex } = await V.createVault('备份恢复密码abc', ITER);
+  assert.equal((await API.createVaultJson(JSON.stringify(json))).status, 201);
+  API.setToken(authKeyHex);
+  const a = new Library(await V.deriveAllKeys(dek), json, dek, null);
+  await a.rescan();
+
+  await a.createCategory('旧分类');
+  a.categoryInfo('旧分类').data.notes.push({
+    id: 'n1', title: '删库前的笔记', content: '还在吗', order: 1000,
+    createdAt: 1, updatedAt: 1, attachments: [], tags: ['测试', '备份'], fav: true,
+  });
+  await a.saveCategory('旧分类');
+  await a.deleteCategory('旧分类');
+  assert.equal(a.categoryInfo('旧分类'), null, '前提:分类已从当前清单消失');
+
+  const groups = await a.listBackupGroups();
+  const group = groups.find((g) => g.name === '旧分类');
+  assert.ok(group, '备份中心必须还能看见已删除分类的备份目录');
+  const list = await a.listBackups('旧分类');
+  assert.ok(list.length >= 1);
+
+  const name = await a.restoreCategoryFromBackup('旧分类', list[0].file, '恢复分类');
+  assert.equal(name, '恢复分类');
+  assert.equal(a.categoryInfo('恢复分类').data.notes[0].title, '删库前的笔记');
+
+  // 服务端也真的有了这个分类;重新扫描后仍能解开
+  await a.rescan();
+  const cat = await a.loadCategory('恢复分类');
+  assert.equal(cat.notes[0].content, '还在吗');
+  assert.deepEqual(cat.notes[0].tags, ['测试', '备份'], '标签必须随分类密文一起恢复');
+  assert.equal(cat.notes[0].fav, true, '收藏状态必须随分类密文一起恢复');
+});
+
 /* ★ 2026-10-06 审计 P0:「已解密的分类」在 rescan 后仍是**旧明文**
  * (rescan 有意保留 data,只锁屏才整体丢弃)。清理若直接拿旧明文清点引用,
  * 清点面就是「本机上次打开该分类时」的库 —— 此后别的设备传上来的图不在引用里,
@@ -1217,4 +1253,80 @@ test('★ __proto__ 作分类名:置顶/篇数/顺序/改名都不丢(P2-6 全�
   assert.ok(Object.prototype.hasOwnProperty.call(after.catMeta, '__proto__'),
     '改名后的元信息必须落成自有键(原型污染在读取时看起来有值,换设备就丢)');
   assert.equal(after.catMeta['__proto__'].pin, true);
+});
+
+/* ---------- 2026-12-05 审计 P0-2 / P1-1:备份恢复 + v2 压缩 ---------- */
+
+test('★ 服务器备份恢复:能拿回旧版;恢复前会把当前版本再备份;etag 同步', async () => {
+  freshEnv();
+  API.clearToken();
+  const { json, dek, authKeyHex } = await V.createVault('备份密码abc', ITER);
+  const created = await API.createVaultJson(JSON.stringify(json));
+  API.setToken(authKeyHex);
+  const lib = new Library(await V.deriveAllKeys(dek), json, dek, created.etag);
+  await lib.rescan();
+  await lib.createCategory('可恢复');
+  const cat = lib.categoryInfo('可恢复');
+  cat.data.notes.push({
+    id: 'n1', title: '第一版', content: 'v1', order: 1000, createdAt: 1, updatedAt: 1, attachments: [],
+  });
+  assert.equal((await lib.saveCategory('可恢复')).ok, true);
+
+  cat.data.notes[0].content = 'v2';
+  cat.data.notes[0].title = '第二版';
+  assert.equal((await lib.saveCategory('可恢复', { backupRequired: true })).ok, true);
+
+  const backups = await lib.listBackups('可恢复');
+  assert.ok(backups.length >= 1, '连续两次覆盖应至少留下第一版的备份');
+  // 找到内容为 v1 的那份(服务端只回密文,客户端逐份解密)
+  let target = null;
+  for (const b of backups) {
+    const bytes = await API.getBackup('可恢复', b.file);
+    const data = await V.decryptCategory(lib.keys.contentKey, bytes);
+    if (data.notes[0]?.content === 'v1') { target = b; break; }
+  }
+  assert.ok(target, '必须能在服务器备份里找到 v1');
+
+  const r = await lib.restoreBackup('可恢复', target.file);
+  assert.equal(r.ok, true);
+  assert.equal(lib.categoryInfo('可恢复').data.notes[0].content, 'v1', '内存里必须已是旧版');
+  const reread = await lib.loadCategory('可恢复', { force: true });
+  assert.equal(reread.notes[0].content, 'v1', '云端必须真的写成旧版');
+  assert.equal(reread.notes[0].title, '第一版');
+
+  // 恢复本身也是覆盖:当前版本(v2)应被再备份一份
+  const after = await lib.listBackups('可恢复');
+  assert.ok(after.length > backups.length, '恢复前的当前版本也必须进备份');
+  const contents = [];
+  for (const b of after) {
+    const data = await V.decryptCategory(lib.keys.contentKey, await API.getBackup('可恢复', b.file));
+    contents.push(data.notes[0]?.content);
+  }
+  assert.ok(contents.includes('v2'), '恢复前的 v2 必须能从备份里找回');
+});
+
+test('★ v2 压缩落盘:大分类字节以版本 2 写入,读回一致', async () => {
+  freshEnv();
+  API.clearToken();
+  const { json, dek, authKeyHex } = await V.createVault('压缩密码abc', ITER);
+  const created = await API.createVaultJson(JSON.stringify(json));
+  API.setToken(authKeyHex);
+  const lib = new Library(await V.deriveAllKeys(dek), json, dek, created.etag);
+  await lib.rescan();
+  await lib.createCategory('大文本');
+  const cat = lib.categoryInfo('大文本');
+  const body = '这是一段会被重复很多次的正文。'.repeat(2000);
+  cat.data.notes.push({
+    id: 'n1', title: '长文', content: body, order: 1000, createdAt: 1, updatedAt: 1, attachments: [],
+  });
+  assert.equal((await lib.saveCategory('大文本')).ok, true);
+
+  const enc = env.VAULT.map.get('cats/大文本.enc').bytes;
+  assert.equal(enc[4], 2, '有压缩收益时必须写 v2(文件头版本=2)');
+  assert.ok(enc.length < new TextEncoder().encode(body).length / 3, '高重复正文应显著压缩');
+
+  const other = await unlockAs('压缩密码abc');
+  await other.rescan();
+  const got = await other.loadCategory('大文本');
+  assert.equal(got.notes[0].content, body, 'v2 必须能被正常读回');
 });

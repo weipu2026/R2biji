@@ -345,12 +345,17 @@ export async function deleteCategory(ctx) {
   const yes = await ctx.modal({
     type: 'confirm', danger: true,
     title: `删除分类「${activeCat}」`,
-    text: '分类文件将从服务器删除,删除前会自动备份(每分类保留最近 10 份)。引用的图片不会自动删,可稍后手动「清理未引用图片」。',
+    text: '分类文件将从服务器删除。删除前会先把当前版本写入服务器备份(每分类保留最近 10 份);'
+      + '如果备份写入失败,删除会被取消,不会出现「删了却没备份」。引用的图片不会自动删,可稍后手动「清理未引用图片」。',
   });
   if (!yes) return;
   try {
-    await S.get('lib').deleteCategory(activeCat);
+    const lib = S.get('lib');
+    if (!lib) return;
+    await lib.deleteCategory(activeCat);
+    if (!S.get('lib')) return; // 删除期间被锁屏:会话已销毁,别再碰 S.lib
     S.clearDirty(activeCat);
+    S.get('lib').discardDraft?.(activeCat);
     S.get('tabs')?.send({ type: 'cats-changed' });
     // 删掉「正在编辑」所在的分类时,编辑视图随 showEmpty 一起消失,editing 必须
     // 一并复位 —— 否则留下「编辑态恒真」的脏状态(moveNoteSelection 被它拦住、
@@ -364,6 +369,333 @@ export async function deleteCategory(ctx) {
   } catch (e) {
     ctx.toast(e.message, 'error');
   }
+}
+
+/**
+ * 服务器备份:列出当前分类的备份,选一份恢复。
+ * 此前 backup/ 只写不读 —— 用户被告知「旧版已备份」,却没有任何入口拿回来。
+ */
+export async function openBackups(ctx) {
+  const S = ctx.store;
+  const name = S.get('activeCat');
+  if (!name) {
+    ctx.toast('先选择一个分类,再查看它的历史备份', 'warn');
+    return;
+  }
+  let list;
+  try {
+    list = await S.get('lib').listBackups(name);
+  } catch (e) {
+    ctx.toast(`读取备份清单失败:${e?.message || e}`, 'error');
+    return;
+  }
+  if (!list.length) {
+    ctx.toast('这个分类在服务器上还没有备份(首次覆盖时才会产生)', 'warn');
+    return;
+  }
+  const picked = await ctx.modal({
+    type: 'custom',
+    title: `「${name}」的服务器备份(${list.length} 份)`,
+    build(body, { choose }) {
+      const tip = document.createElement('p');
+      tip.className = 'modal-text';
+      tip.textContent = '备份在服务器上是加密的,只在本机解密。恢复会用所选版本覆盖当前分类;'
+        + '服务器会先把「当前版本」再备份一次,备份失败则中止。';
+      body.appendChild(tip);
+      const ul = document.createElement('ul');
+      ul.className = 'backup-list';
+      for (const b of list) {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.className = 'btn ghost tiny block';
+        const kb = Math.max(1, Math.round((b.size || 0) / 1024));
+        btn.textContent = `${ctx.fmtTime(b.uploaded)} · ${kb} KB`;
+        btn.addEventListener('click', () => choose(b.file));
+        li.appendChild(btn);
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+    },
+  });
+  if (!picked || !S.get('lib')) return;
+  const yes = await ctx.modal({
+    type: 'confirm', danger: true,
+    title: '恢复这份备份?',
+    text: `将用所选版本覆盖「${name}」的当前内容。当前版本会先被服务器备份,恢复后仍可退回。`,
+    okLabel: '恢复',
+  });
+  if (!yes || !S.get('lib')) return;
+  try {
+    const r = await S.get('lib').restoreBackup(name, picked);
+    if (!S.get('lib')) return;
+    if (r?.conflict) {
+      ctx.toast('云端刚被其他设备修改,本次恢复未执行;请刷新后再试', 'error');
+      return;
+    }
+    S.get('tabs')?.send({ type: 'cat-saved', name });
+    if (S.get('activeCat') === name) await openCategory(ctx, name);
+    if (!S.get('lib')) return;
+    renderCategoryList(ctx);
+    ctx.toast(`「${name}」已恢复到所选备份;恢复前的版本也已备份`);
+  } catch (e) {
+    ctx.toast(`恢复失败:${e?.message || e}`, 'error');
+  }
+}
+
+/**
+ * 备份中心:列出 backup/ 下所有分类目录(含已删除 / 改名前的旧名)。
+ * 这是「删除时承诺已备份,删完却找不到入口」的补齐:入口不能依赖 activeCat,
+ * 否则分类一旦从分类清单消失,旧备份就永远不可达。
+ */
+export async function openBackupCenter(ctx) {
+  const S = ctx.store;
+  const lib = S.get('lib');
+  if (!lib) return;
+  let groups;
+  try {
+    groups = await lib.listBackupGroups();
+  } catch (e) {
+    ctx.toast(`读取备份中心失败:${e?.message || e}`, 'error');
+    return;
+  }
+  if (!groups.length) {
+    ctx.toast('服务器上还没有分类备份;首次覆盖/删除/改名时才会产生', 'warn');
+    return;
+  }
+  const picked = await ctx.modal({
+    type: 'custom',
+    title: `备份中心(${groups.length} 个分类)`,
+    text: '这些是服务器上保留的分类历史版本,含已删除或改名前的旧目录。'
+      + '恢复只会新建分类,不会覆盖现有分类。',
+    build(body, { choose }) {
+      const ul = document.createElement('ul');
+      ul.className = 'backup-list';
+      for (const g of groups) {
+        const li = document.createElement('li');
+        li.className = 'trash-row';
+        const info = document.createElement('div');
+        info.className = 'trash-info';
+        const title = document.createElement('div');
+        title.className = 'trash-title';
+        title.textContent = g.name;
+        const meta = document.createElement('div');
+        meta.className = 'trash-meta';
+        const current = !!S.get('lib')?.categoryInfo(g.name);
+        meta.textContent = `${g.count} 份 · 最近 ${ctx.fmtTime(g.latest)}`
+          + (current ? ' · 当前分类' : ' · 已删除 / 改名前的旧名');
+        info.append(title, meta);
+        const btn = document.createElement('button');
+        btn.className = 'btn ghost small';
+        btn.textContent = '查看备份';
+        btn.addEventListener('click', () => choose(g.name));
+        li.append(info, btn);
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+    },
+  });
+  if (!picked || !S.get('lib')) return;
+
+  let list;
+  try {
+    list = await S.get('lib').listBackups(picked);
+  } catch (e) {
+    ctx.toast(`读取「${picked}」的备份清单失败:${e?.message || e}`, 'error');
+    return;
+  }
+  if (!list.length) {
+    ctx.toast(`「${picked}」的备份已被轮换掉,请刷新备份中心`, 'warn');
+    return;
+  }
+  const file = await ctx.modal({
+    type: 'custom',
+    title: `「${picked}」的服务器备份(${list.length} 份)`,
+    text: '恢复会新建一个分类;原备份不会被删除,可以反复恢复。',
+    build(body, { choose }) {
+      const ul = document.createElement('ul');
+      ul.className = 'backup-list';
+      for (const b of list) {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.className = 'btn ghost tiny block';
+        const kb = Math.max(1, Math.round((b.size || 0) / 1024));
+        btn.textContent = `${ctx.fmtTime(b.uploaded)} · ${kb} KB`;
+        btn.addEventListener('click', () => choose(b.file));
+        li.appendChild(btn);
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+    },
+  });
+  if (!file || !S.get('lib')) return;
+
+  const current = S.get('lib')?.categoryInfo(picked);
+  const target = await ctx.modal({
+    type: 'prompt',
+    title: '恢复为新分类',
+    label: '新分类名',
+    value: current ? `${picked}-恢复` : picked,
+    text: '只新建分类,不覆盖现有内容。名字与现有分类重复时会拒绝。',
+  });
+  if (target == null || !S.get('lib')) return;
+  try {
+    const name = await S.get('lib').restoreCategoryFromBackup(picked, file, target);
+    if (!S.get('lib')) return;
+    S.get('tabs')?.send({ type: 'cats-changed' });
+    renderCategoryList(ctx);
+    await openCategory(ctx, name);
+    if (!S.get('lib')) return;
+    ctx.toast(`已从「${picked}」的备份恢复为新分类「${name}」`);
+  } catch (e) {
+    ctx.toast(`恢复分类失败:${e?.message || e}`, 'error');
+  }
+}
+
+/* ================= 全库视图(全部 / 最近 / 收藏 + 标签) ================= */
+
+/**
+ * 跨分类浏览。刻意不改变侧栏当前分类,只弹一个可筛选的列表:
+ * 直接复用 loadAllCategories 的既有缓存,不引入服务端索引;标签与收藏都
+ * 存在笔记对象里(随分类密文加密),服务器看不到。
+ */
+export async function openAllNotes(ctx, opts = {}) {
+  const S = ctx.store;
+  const lib = S.get('lib');
+  if (!lib) return;
+  const trigger = ctx.dom.byId('btnAllNotes');
+  if (trigger) { trigger.disabled = true; trigger.setAttribute('aria-busy', 'true'); }
+  try {
+    await lib.loadAllCategories();
+  } catch (e) {
+    ctx.toast(`读取全库失败:${e?.message || e}`, 'error');
+    return;
+  } finally {
+    if (trigger) {
+      trigger.disabled = false;
+      if (typeof trigger.removeAttribute === 'function') trigger.removeAttribute('aria-busy');
+    }
+  }
+  if (S.get('lib') !== lib) return; // await 期间被锁定,别再弹窗
+
+  const catNames = [...lib.categories.keys()].sort((a, b) => a.localeCompare(b, 'zh'));
+  const entries = [];
+  for (const cat of catNames) {
+    const info = lib.categoryInfo(cat);
+    const notes = F.sortNotes(info?.data?.notes || []);
+    for (const note of notes) entries.push({ cat, note });
+  }
+  if (!entries.length) {
+    ctx.toast('还没有笔记,先在某个分类里写一篇');
+    return;
+  }
+  const allTags = [...new Set(entries.flatMap((e) => F.parseTags(e.note.tags)))]
+    .sort((a, b) => a.localeCompare(b, 'zh'));
+
+  const state = { tab: 'all', tag: opts.tag || null };
+  const picked = await ctx.modal({
+    type: 'custom',
+    title: `全部笔记(${entries.length} 篇)`,
+    build(body, { choose }) {
+      const tabs = document.createElement('div');
+      tabs.className = 'all-tabs';
+      tabs.setAttribute('role', 'tablist');
+      const tagBar = document.createElement('div');
+      tagBar.className = 'all-tagbar';
+      const list = document.createElement('div');
+      list.className = 'all-notes-list';
+      body.append(tabs, tagBar, list);
+
+      const tabBtn = (key, label) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'all-tab';
+        b.dataset.tab = key;
+        b.textContent = label;
+        b.setAttribute('role', 'tab');
+        b.addEventListener('click', () => { state.tab = key; render(); });
+        tabs.appendChild(b);
+      };
+      tabBtn('all', '全部');
+      tabBtn('recent', '最近');
+      tabBtn('fav', '收藏');
+
+      const tagBtn = (tag, label) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'tag-chip';
+        b.textContent = label;
+        b.dataset.tag = tag ?? '';
+        b.addEventListener('click', () => { state.tag = tag; render(); });
+        tagBar.appendChild(b);
+      };
+      if (allTags.length) {
+        tagBtn(null, '全部标签');
+        for (const tag of allTags) tagBtn(tag, `#${tag}`);
+      } else {
+        tagBar.hidden = true;
+      }
+
+      const visible = () => {
+        let rows = entries;
+        if (state.tag) rows = rows.filter((e) => F.parseTags(e.note.tags).includes(state.tag));
+        if (state.tab === 'fav') rows = rows.filter((e) => e.note.fav === true);
+        if (state.tab === 'recent') {
+          rows = [...rows].sort((a, b) => (b.note.updatedAt || 0) - (a.note.updatedAt || 0)).slice(0, 40);
+        }
+        return rows;
+      };
+
+      const render = () => {
+        for (const b of tabs.querySelectorAll('.all-tab')) {
+          const on = b.dataset.tab === state.tab;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+        }
+        for (const b of tagBar.querySelectorAll('.tag-chip')) {
+          const on = state.tag ? b.dataset.tag === state.tag : !b.dataset.tag;
+          b.classList.toggle('active', on);
+        }
+        list.textContent = '';
+        const rows = visible();
+        if (!rows.length) {
+          const empty = document.createElement('p');
+          empty.className = 'modal-text';
+          empty.textContent = state.tag ? `没有带「${state.tag}」标签的笔记` : '这一栏还没有笔记';
+          list.appendChild(empty);
+          return;
+        }
+        let lastCat = null;
+        for (const e of rows) {
+          // 「全部」按分类分组;最近/收藏是平铺的,不插分类小标题
+          if (state.tab === 'all' && e.cat !== lastCat) {
+            lastCat = e.cat;
+            const h = document.createElement('div');
+            h.className = 'all-cat-head';
+            h.textContent = e.cat;
+            list.appendChild(h);
+          }
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'all-note-row';
+          const title = document.createElement('span');
+          title.className = 'all-note-title';
+          title.textContent = (e.note.fav ? '★ ' : '') + (e.note.title || '无标题');
+          const meta = document.createElement('span');
+          meta.className = 'all-note-meta';
+          const tags = F.parseTags(e.note.tags);
+          meta.textContent = `${e.cat} · ${ctx.fmtTime(e.note.updatedAt)}`
+            + (tags.length ? ` · ${tags.map((t) => `#${t}`).join(' ')}` : '');
+          row.append(title, meta);
+          row.addEventListener('click', () => choose({ cat: e.cat, id: e.note.id }));
+          list.appendChild(row);
+        }
+      };
+      render();
+    },
+  });
+  if (!picked || S.get('lib') !== lib) return;
+  const opened = await openCategory(ctx, picked.cat);
+  if (opened) ctx.openNote(picked.id);
 }
 
 /* ================= 笔记列表 ================= */

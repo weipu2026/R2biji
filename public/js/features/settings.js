@@ -132,6 +132,20 @@ export async function openSettings(ctx) {
           { value: '30', label: '30 分钟' },
         ], (v) => ctx.saveSettings({ autoLockMinutes: Number(v) || 0 })));
 
+        /* 恢复钥匙:单独下载 vault.json。它不是全库备份 —— 只有钥匙,
+         * 没有分类/附件密文;桶丢了救不了。由用户点击触发 anchor。 */
+        const keyBtn = document.createElement('button');
+        keyBtn.type = 'button';
+        keyBtn.className = 'btn ghost small';
+        keyBtn.textContent = '下载';
+        keyBtn.addEventListener('click', () => { ctx.downloadVaultBackup(); });
+        row(body, '恢复钥匙', keyBtn);
+        const keyNote = document.createElement('p');
+        keyNote.className = 'set-note';
+        keyNote.textContent = '只含 vault.json(钥匙),不含笔记/附件;下载后请从浏览器下载目录移走。'
+          + '真正兜底请定期「导出全库备份」。改主密码后旧副本仍然有效,必须销毁。';
+        body.appendChild(keyNote);
+
         /* 本机凭据:清掉这台设备上一切「下次不用输」的状态。
          * ★ 只在**手动点击**时执行 —— 不挂锁定、不挂自动锁屏、不挂关页面
          *   (用户 2026-11-03 明确要求「仅限于我手动清除」):那些自动路径会

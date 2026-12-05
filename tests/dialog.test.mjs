@@ -191,8 +191,8 @@ test('confirm 正对照:不传 okLabel 时 danger 仍是「删除」(删除类�
 test('conflict:三个按钮各自返回对应动作', async () => {
   for (const [label, expected] of [
     ['用我的版本覆盖', 'mine'],
-    ['以磁盘版本为准', 'disk'],
-    ['取消', 'cancel'],
+    ['以云端版本为准', 'disk'],
+    ['稍后处理', 'cancel'],
   ]) {
     const { body } = installDom();
     const p = modal({ type: 'conflict', title: '「秘钥」在云端已被其他设备修改' });
@@ -298,6 +298,20 @@ test('P2-9 正对照:覆盖成功({ok:true})→ 绿字且不入队', async () =>
   const last = dom.toasts.children[dom.toasts.children.length - 1];
   assert.ok(String(last.className).includes('toast-error') === false, '成功时不该报错');
   assert.equal(store.get('dirty').has('乙'), false, '成功时不该入队');
+});
+
+test('★ 冲突弹窗打开后被锁屏(lib=null):选「稍后处理」不得再解引用 null', async () => {
+  /* 旧实现的 TypeError 路径:弹窗前 clearDirty 把该分类移出脏集 → 老板键/远端锁定
+   * 看到 dirty.size===0 就不等保存,直接 releaseSession 把 S.lib 置 null;
+   * 弹窗落定后代码继续 S.lib.categoryInfo(...) → TypeError。 */
+  const dom = installDom();
+  store.clearDirty('丁');
+  store.set('lib', { categoryInfo: () => ({ data: { notes: [] }, lastSeenEtag: 'e1' }) });
+  const p = handleConflict('丁');
+  store.set('lib', null); // 模拟弹窗期间锁屏销毁会话
+  btn(dom.body, '稍后处理').click();
+  await p; // 只要不抛 TypeError 就通过
+  assert.equal(store.get('dirty').has('丁'), false, '会话已销毁时不得把无人认领的分类塞回脏集');
 });
 
 

@@ -101,7 +101,7 @@ const fixture = await (async () => {
     { name: `blobs/${blob1}`, bytes: encBlob1 },
     { name: `blobs/${blob2}`, bytes: encBlob2 },
   ];
-  return { zipBytes: zipStore(entries), blob1, blob2, catWork, catSecret, keys };
+  return { zipBytes: zipStore(entries), blob1, blob2, catWork, catSecret, keys, json, dek };
 })();
 
 /* ---------- 用例 ---------- */
@@ -124,6 +124,23 @@ test('主流程:备份包 + 正确密码 → 分类/笔记/附件全部解出', 
   assert.deepEqual([...r.attachments[0].bytes], [...ATTACH_BYTES]);
   // 未被任何笔记引用的附件回落到内容寻址名
   assert.equal(r.attachments[1].name, fixture.blob2);
+});
+
+test('v2 压缩分类:应急恢复页必须能解(格式升级不能把救灾页废掉)', async () => {
+  const text = '应急恢复页也要能读的重复正文。'.repeat(800);
+  const data = {
+    notes: [{ id: 'v2', title: 'v2 分类', order: 1000, createdAt: 1, updatedAt: 1, content: text, attachments: [] }],
+    trash: [],
+  };
+  const enc = await encryptCategory(fixture.keys.contentKey, data);
+  assert.equal(enc[4], 2, '前置:大文本必须写成 v2');
+  const zip = zipStore([
+    { name: 'vault.json', bytes: new TextEncoder().encode(JSON.stringify(fixture.json, null, 2)) },
+    { name: 'cats/v2.enc', bytes: enc },
+  ]);
+  const r = await recover.decryptBackupPackage(zip, PASSWORD);
+  assert.equal(r.failures.length, 0, `v2 不应解失败:${r.failures.join(';')}`);
+  assert.equal(r.categories[0].data.notes[0].content, text);
 });
 
 test('错误密码:明确报「主密码不对」,不得有半点含糊', async () => {

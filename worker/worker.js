@@ -15,9 +15,13 @@
  *                               或改主密码(需 Bearer,If-Match CAS)
  *   GET    /api/cats             鉴权:分类清单 [{name,size,uploaded}]
  *   GET    /api/cat?key=名        鉴权:分类密文 + ETag
- *   PUT    /api/cat?key=名        鉴权:If-Match CAS 覆盖(成功后自动备份旧版,
- *                               每分类保留 10 份);If-None-Match:* 仅新建
- *   DELETE /api/cat?key=名        鉴权:备份后删除
+ *   PUT    /api/cat?key=名        鉴权:If-Match CAS 覆盖(常规保存按 10 分钟窗口采样备份;
+ *                                X-Backup-Required:1 时先备份后覆盖,备份失败 503);
+ *                                If-None-Match:* 仅新建
+ *   DELETE /api/cat?key=名        鉴权:先备份后删除,备份失败 503
+ *   GET    /api/backups?key=名    鉴权:该分类的备份清单(新→旧)
+ *   GET    /api/backup-groups     鉴权:所有备份分组(含已删除/改名前的旧目录)
+ *   GET    /api/backup?key=名&file=备份文件名  鉴权:下载一份备份密文(客户端解密)
  *   GET    /api/blobs            鉴权:附件清单
  *   GET    /api/blob?key=名       鉴权:附件密文
  *   PUT    /api/blob?key=名       鉴权:内容寻址入库(已存在即 200 去重)
@@ -35,7 +39,9 @@
  * (限流计数器曾因挂在 env 上而完全失效,回归用例见 tests/worker.test.mjs)
  * ============================================================ */
 
-import { planBackupRotation, backupFileName, KEEP_BACKUPS_PER_CATEGORY } from '../public/js/format.js';
+import {
+  planBackupRotation, backupFileName, parseBackupFileName, KEEP_BACKUPS_PER_CATEGORY,
+} from '../public/js/format.js';
 
 const VAULT_KEY = 'vault.json';
 const CAT_PREFIX = 'cats/';
@@ -48,6 +54,15 @@ const BACKUP_PREFIX = 'backup/';
 const MAX_VAULT_BYTES = 16 * 1024;
 const MAX_CAT_BYTES = 30 * 1024 * 1024;
 const MAX_BLOB_BYTES = 50 * 1024 * 1024;
+
+/** 常规保存的备份节流窗口:同一分类 10 分钟内最多留一份「自动备份」。
+ *  ★ 每次保存都备份会把 10 份窗口挤成最近 40 秒(4s 自动保存 × 10),
+ *    用户真正需要回滚时旧版早就被挤掉了。常规保存改为按时间窗采样;
+ *    删除 / 强制覆盖 / 改主密码这类**不可逆**动作无视窗口,必须当场备份。
+ *    备份失败也不再静默:常规保存如实回 backup:'failed',不可逆动作直接中止。 */
+const BACKUP_WINDOW_MS = 10 * 60 * 1000;
+/** 客户端要求「这次覆盖必须先备份,失败就别写」时带的自定义头 */
+const BACKUP_REQUIRED_HEADER = 'x-backup-required';
 
 const AUTH_FAIL_LIMIT = 15;
 const AUTH_BLOCK_MS = 10 * 60 * 1000;
@@ -284,20 +299,50 @@ function shortRand() {
 }
 
 /** 写入一份备份并滚动轮换。oldBytes 由调用方在覆盖/删除前读好。
- *  ★ 备份是尽力而为的安全层,失败**绝不连累主操作**:主数据 CAS 已成功,
- *    这里若把异常抛上去,客户端会拿着请求失败前的旧 etag 反复重试 →
- *    每次都撞 412,陷入「保存成功却报错」的死循环(上层还只会看到裸错误页)。
- *    所以失败只记日志,主流程照常返回成功。 */
+ *  ★ 返回结果而不是抛异常,调用方按场景决定语义:
+ *    · 常规保存(先 CAS 后备份):失败只回 backup:'failed',主数据已成功,不能反悔;
+ *    · 不可逆动作(删除 / 强制覆盖 / 改主密码):**先备份后覆盖**,
+ *      失败必须中止并回 503 —— 否则就是「先毁掉再告诉用户没备份」。
+ *  ★ 备份写失败不能连累主保存还有一层原因:客户端会拿着请求失败前的旧 etag
+ *    反复重试,每次都撞 412,陷入「保存成功却报错」的死循环。 */
 async function writeBackup(env, backupBase, oldBytes) {
   try {
+    if (!oldBytes || oldBytes.length === 0) return { ok: true, key: null };
     const basePrefix = `${BACKUP_PREFIX}${backupBase}/`;
-    await env.VAULT.put(`${basePrefix}${backupFileName(backupBase, Date.now(), shortRand())}`, oldBytes);
+    const key = `${basePrefix}${backupFileName(backupBase, Date.now(), shortRand())}`;
+    await env.VAULT.put(key, oldBytes);
     const names = (await listAll(env.VAULT, basePrefix)).map((o) => o.key.slice(basePrefix.length));
     for (const fname of planBackupRotation(names, KEEP_BACKUPS_PER_CATEGORY)) {
       try { await env.VAULT.delete(basePrefix + fname); } catch { /* 轮换失败可容忍 */ }
     }
+    return { ok: true, key };
   } catch (e) {
-    console.error(`[jmbiji] 写备份失败(${backupBase}),主数据不受影响:`, e);
+    console.error(`[jmbiji] 写备份失败(${backupBase}):`, e);
+    return { ok: false, key: null, message: String(e?.message || e) };
+  }
+}
+
+/** 条件写被拒(412)/删除被拒时,把「为这次操作刚写下的备份」撤回:
+ *  被拒绝的写入没有替换任何版本,不该在备份里混进一份没被替换的副本,
+ *  也不该因一次失败的重试挤掉真正有用的旧备份。 */
+async function discardBackup(env, written) {
+  if (!written?.ok || !written.key) return;
+  try { await env.VAULT.delete(written.key); } catch { /* 撤回失败只多一份冗余,可容忍 */ }
+}
+
+/** 该分类最近一份备份的时间(毫秒);没有备份或读不到时返回 0(= 该备份)。 */
+async function latestBackupAt(env, base) {
+  try {
+    const prefix = `${BACKUP_PREFIX}${base}/`;
+    const objects = await listAll(env.VAULT, prefix);
+    let latest = 0;
+    for (const o of objects) {
+      const t = o.uploaded instanceof Date ? o.uploaded.getTime() : Number(o.uploaded);
+      if (Number.isFinite(t) && t > latest) latest = t;
+    }
+    return latest;
+  } catch {
+    return 0; // 列不出备份就保守地当作「该备份」,宁可多写一份也不留空窗
   }
 }
 
@@ -354,14 +399,47 @@ async function putCategory(method, headers, body, env, name) {
     return fail(428, 'need-if-match', 'If-Match: * 不是有效的条件写,请带上真实 etag');
   }
   if (!im.ok) return fail(428, 'need-if-match', '缺少 If-Match(条件写,防多端互相覆盖)');
-  const current = await env.VAULT.get(r2key);
-  if (!current) return fail(404, 'missing', '分类已被其他设备删除');
-  const oldBytes = current instanceof Uint8Array ? current : new Uint8Array(await current.arrayBuffer());
+  /* ★ 常规保存只需要知道「对象还在」和它的当前大小,不必把旧密文读进 isolate:
+   *   30MB 分类时 get 旧包 + put 新包 = 两份同时在内存里,两并发就逼近 128MB 上限。
+   *   只有确实要写备份(窗口到期 / 强制备份)时才 get 旧包。 */
+  const head = await env.VAULT.head(r2key);
+  if (!head) return fail(404, 'missing', '分类已被其他设备删除');
+  const backupRequired = (headers[BACKUP_REQUIRED_HEADER] || '').trim() === '1';
+  let needBackup = backupRequired;
+  if (!needBackup) {
+    const latest = await latestBackupAt(env, name);
+    needBackup = !latest || Date.now() - latest >= BACKUP_WINDOW_MS;
+  }
+  let oldBytes = null;
+  let preBackup = null;
+  if (needBackup) {
+    const current = await env.VAULT.get(r2key);
+    if (!current) return fail(404, 'missing', '分类已被其他设备删除');
+    oldBytes = current instanceof Uint8Array ? current : new Uint8Array(await current.arrayBuffer());
+    /* 不可逆动作:先把旧版落盘,成功才允许覆盖。失败 → 503,主数据一个字节都不动。 */
+    if (backupRequired) {
+      preBackup = await writeBackup(env, name, oldBytes);
+      if (!preBackup.ok) {
+        return fail(503, 'backup-failed', `旧版备份失败，已取消覆盖：${preBackup.message}`);
+      }
+    }
+  }
   const res = await env.VAULT.put(r2key, raw, { onlyIf: { etagMatches: im.etag } });
-  if (!res) return fail(412, 'conflict', '服务器上的版本已变化(其他设备刚保存),请刷新后重试');
-  // CAS 成功 → 立即备份被替换的旧版(拒绝写入不产生备份)
-  await writeBackup(env, name, oldBytes);
-  return json({ ok: true, etag: res.etag });
+  if (!res) {
+    await discardBackup(env, preBackup); // 没替换任何版本 → 撤回这份「备份」
+    return fail(412, 'conflict', '服务器上的版本已变化(其他设备刚保存),请刷新后重试');
+  }
+  let backup = 'skipped';
+  if (needBackup) {
+    if (backupRequired) {
+      backup = 'ok';
+    } else {
+      // 常规保存:主数据已成功,备份失败只能如实上报,不能回滚
+      const b = await writeBackup(env, name, oldBytes);
+      backup = b.ok ? 'ok' : 'failed';
+    }
+  }
+  return json({ ok: true, etag: res.etag, backup });
 }
 
 /** 在同一库内找「与 name 仅大小写/Unicode 兼容等价、但键名不同」的既有分类。
@@ -398,14 +476,19 @@ async function deleteCategory(headers, env, name) {
     return fail(412, 'conflict', '分类刚被其他设备修改,请重新打开后再删除');
   }
   const old = await env.VAULT.get(r2key);
-  if (old) {
-    const oldBytes = old instanceof Uint8Array ? old : new Uint8Array(await old.arrayBuffer());
-    await writeBackup(env, name, oldBytes);
+  if (!old) return fail(404, 'missing', '分类不存在');
+  const oldBytes = old instanceof Uint8Array ? old : new Uint8Array(await old.arrayBuffer());
+  /* ★ 删除是**不可逆**动作:先备份,备份失败就中止(503),绝不先删再报告没备份。
+   *   旧实现吞掉备份失败继续 delete,客户端还照常提示「旧版本已自动备份」。 */
+  const preBackup = await writeBackup(env, name, oldBytes);
+  if (!preBackup.ok) {
+    return fail(503, 'backup-failed', `旧版备份失败，已取消删除：${preBackup.message}`);
   }
   // delete 前最后核对一次版本:上面 head→get→backup 之间仍可能被并发写插空,
   // 这次比对把竞态窗口压缩到最后一步(R2 的 delete 不支持条件参数,这是极限)
   const latest = await env.VAULT.head(r2key);
   if (latest && normEtag(latest.etag) !== im.etag) {
+    await discardBackup(env, preBackup);
     return fail(412, 'conflict', '分类刚被其他设备修改,请重新打开后再删除');
   }
   await env.VAULT.delete(r2key);
@@ -499,21 +582,23 @@ export async function handleApi(method, url, headers, body, env) {
         //   (2026-09-29 审计 P2-8:离线给 put 注入延迟即复现 200/200。)
         //   分类路径自始就是原子的(见上方 putCategory 的 onlyIf.etagMatches),
         //   本次把 vault 路径补成同一语义 —— 两条路径不再一个有条件、一个没有。
-        /* 先取旧版留给备份(put 成功后就再也拿不到了)。原子性仍由下面的 onlyIf
-         * 保证:期间若有并发写,put 返回 null → 直接 412,不会把「不是被替换的
-         * 那一版」写成备份。 */
+        /* ★ 改主密码是**不可逆**操作:旧 wrap 一旦被覆盖,新 vault 若解不开 DEK,
+         *   全库就永久不可解。所以必须**先备份、备份成功才覆盖**;备份失败回 503,
+         *   vault.json 保持原样(旧实现先覆盖后备份,备份失败只剩一句日志)。
+         *   落在 backup/vault/vault.<ts>.enc,与分类备份前缀互不交叉。 */
         const before = await env.VAULT.get(VAULT_KEY);
-        const res = await env.VAULT.put(VAULT_KEY, raw, { onlyIf: { etagMatches: normEtag(cur.etag) } });
-        if (!res) return fail(412, 'conflict', 'vault.json 已被其他会话修改,请重新解锁');
-        /* ★ 改主密码是**不可逆**操作(2026-10-17 审计 P1):旧 wrap 一旦被覆盖,
-         *   新 vault 若解不开 DEK,全库就永久不可解 —— 而分类的覆盖/删除都留了
-         *   备份,唯独这条最该留的没有。复用 writeBackup 的轮换逻辑,落在
-         *   backup/vault/vault.<ts>.enc(与分类备份前缀互不交叉)。 */
-        if (before) {
-          const beforeBytes = before instanceof Uint8Array ? before : new Uint8Array(await before.arrayBuffer());
-          await writeBackup(env, 'vault', beforeBytes);
+        if (!before) return fail(412, 'conflict', 'vault.json 已被其他会话修改,请重新解锁');
+        const beforeBytes = before instanceof Uint8Array ? before : new Uint8Array(await before.arrayBuffer());
+        const preBackup = await writeBackup(env, 'vault', beforeBytes);
+        if (!preBackup.ok) {
+          return fail(503, 'backup-failed', `旧版 vault 备份失败，已取消改密码：${preBackup.message}`);
         }
-        return json({ ok: true, etag: res.etag });
+        const res = await env.VAULT.put(VAULT_KEY, raw, { onlyIf: { etagMatches: normEtag(cur.etag) } });
+        if (!res) {
+          await discardBackup(env, preBackup); // 没替换任何版本 → 撤回这份「备份」
+          return fail(412, 'conflict', 'vault.json 已被其他会话修改,请重新解锁');
+        }
+        return json({ ok: true, etag: res.etag, backup: 'ok' });
       }
       // 建库:只允许创建一次
       const created = await env.VAULT.put(VAULT_KEY, raw, { onlyIf: onlyIfNoneMatchStar() });
@@ -554,6 +639,69 @@ export async function handleApi(method, url, headers, body, env) {
     if (method === 'PUT') return putCategory(method, headers, body, env, name);
     if (method === 'DELETE') return deleteCategory(headers, env, name);
     return fail(405, 'method', '不支持的请求方法');
+  }
+
+  /* ---- 备份读取(只读,鉴权后) ----
+   * 此前 backup/ 只有写没有读,「服务器上留了 10 份」对用户是不可见的:
+   * 误覆盖后应用内没有任何恢复入口。这里补三条只读接口:
+   *   GET /api/backup-groups → 所有备份分组(含已删除/改名前的旧目录)
+   *   GET /api/backups?key=分类   → 该分类的备份清单(新→旧)
+   *   GET /api/backup?key=分类&file=文件名 → 下载一份备份密文(客户端解密)
+   * 文件名必须能解析回**同一个分类**,否则拒绝 —— 防止拿 A 分类的 key 读 B 分类的备份。 */
+  /* ---- 备份分组(只读,鉴权后) ----
+   * 侧栏「备份中心」要能在分类已被删除/改名后仍看到它的旧备份:
+   * 只靠 GET /api/backups?key=名 不够 —— 分类名已经从清单里消失,前端根本不知道
+   * 该拿哪个名字来问。这里一次性列出 backup/ 下所有合法分类目录,只回元信息。 */
+  if (resource === 'backup-groups' && parts.length === 2 && method === 'GET') {
+    const objects = await listAll(env.VAULT, BACKUP_PREFIX);
+    const groups = new Map();
+    for (const o of objects) {
+      const rest = o.key.slice(BACKUP_PREFIX.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) continue;
+      const name = rest.slice(0, slash);
+      const file = rest.slice(slash + 1);
+      if (!validCatName(name)) continue;
+      const parsed = parseBackupFileName(file);
+      if (!parsed || parsed.base !== name) continue;
+      const uploaded = o.uploaded instanceof Date ? o.uploaded.getTime() : Number(o.uploaded) || 0;
+      const g = groups.get(name) || { name, count: 0, latest: 0, latestFile: '' };
+      g.count += 1;
+      if (uploaded >= g.latest) { g.latest = uploaded; g.latestFile = file; }
+      groups.set(name, g);
+    }
+    const list = [...groups.values()].sort((a, b) => b.latest - a.latest);
+    return json({ groups: list });
+  }
+
+  if (resource === 'backups' && parts.length === 2 && method === 'GET') {
+    const name = validCatName(u.searchParams.get('key') ?? '');
+    if (!name) return fail(400, 'bad-name', '分类名不合法');
+    const prefix = `${BACKUP_PREFIX}${name}/`;
+    const objects = await listAll(env.VAULT, prefix);
+    const backups = objects
+      .map((o) => ({ file: o.key.slice(prefix.length), size: o.size, uploaded: o.uploaded instanceof Date ? o.uploaded.getTime() : o.uploaded }))
+      .filter((b) => {
+        const parsed = parseBackupFileName(b.file);
+        return parsed && parsed.base === name;
+      })
+      .sort((a, b) => b.uploaded - a.uploaded);
+    return json({ backups });
+  }
+
+  if (resource === 'backup' && parts.length === 2 && method === 'GET') {
+    const name = validCatName(u.searchParams.get('key') ?? '');
+    const file = u.searchParams.get('file') ?? '';
+    if (!name) return fail(400, 'bad-name', '分类名不合法');
+    const parsed = parseBackupFileName(file);
+    // 只允许「本分类目录下的合法备份名」;file 里带 / 也解析不出来,天然挡掉路径穿越
+    if (!parsed || parsed.base !== name || parsed.name !== file) {
+      return fail(400, 'bad-name', '备份文件名不合法');
+    }
+    const obj = await env.VAULT.get(`${BACKUP_PREFIX}${name}/${file}`);
+    if (!obj) return fail(404, 'missing', '备份不存在或已按保留策略轮换掉');
+    const buf = obj instanceof Uint8Array ? obj : new Uint8Array(await obj.arrayBuffer());
+    return binary(buf, { etag: quote(obj.etag) });
   }
 
   if (resource === 'blobs' && parts.length === 2 && method === 'GET') {

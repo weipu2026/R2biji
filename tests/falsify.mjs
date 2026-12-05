@@ -1847,7 +1847,7 @@ const MUTANTS = [
   {
     label: 'data-controls 声明整个摘掉(自愈判据失去判据源)',
     file: 'public/index.html',
-    from: '<html lang="zh-CN" data-controls="pwInput pwBtn pwConfirm btnLock btnMenu sideBackdrop btnAddCat btnRenameCat btnDelCat btnAddNote btnEdit readView btnDone btnSaveNow btnCopyAll btnDelNote btnHistory btnMono btnAddAtt attInput btnChangePw btnTrash btnExportMd readBody editTitle editBody searchBox btnTheme btnHelpKeys btnImport importInput rememberDevice btnSettings btnPrint">',
+    from: '<html lang="zh-CN" data-controls="pwInput pwBtn pwConfirm btnImportVault vaultImportInput btnLock btnMenu sideBackdrop btnAddCat btnRenameCat btnCatBackups btnDelCat btnAddNote btnEdit readView btnDone btnSaveNow btnRetrySave btnCopyAll btnDelNote btnHistory btnMono btnAddAtt attInput btnChangePw btnTrash btnBackupCenter btnExportMd readBody editTitle editTags editBody searchBox btnTheme btnHelpKeys btnImport importInput rememberDevice btnSettings btnPrint btnFav btnAllNotes">',
     to: '<html lang="zh-CN"> // MUTANT',
     expect: 'A15',
   },

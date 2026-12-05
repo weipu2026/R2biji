@@ -26,6 +26,11 @@ export const PBKDF2_ITERATIONS_MAX = 8_000_000;
 /** 文件魔数:分类文件 JMB1 / 图片附件 JMBB */
 export const MAGIC = { CATEGORY: 'JMB1', BLOB: 'JMBB' };
 export const FORMAT_VERSION = 1;
+/** v2:同一 GCM 封装,明文先 gzip。分类 JSON 的重复键名/附件数组压缩率通常 3~6×,
+ *  直接减少 PUT/备份的字节量;旧客户端遇到 v2 会明确报「不支持的格式版本」,
+ *  不会静默解错。 */
+export const FORMAT_VERSION_GZIP = 2;
+export const SUPPORTED_VERSIONS = [FORMAT_VERSION, FORMAT_VERSION_GZIP];
 
 /** 文件头长度:魔数 4B + 版本 1B + nonce 12B */
 export const HEADER_LEN = 17;
@@ -173,6 +178,11 @@ export function deriveAttachKey(dekBytes) {
 export function deriveFilenameKey(dekBytes) {
   return deriveSubkey(dekBytes, 'JMBIJI-filename-v1', { name: 'HMAC', hash: 'SHA-256', length: 256 }, ['sign', 'verify']);
 }
+/** 本地草稿专用子密钥:**只**用来加密 IndexedDB 里的未保存草稿。
+ *  与 content/attach/filename 域分离:即使草稿库泄露,也拿不到分类正文的钥匙。 */
+export function deriveDraftKey(dekBytes) {
+  return deriveSubkey(dekBytes, 'JMBIJI-draft-v1', { name: 'AES-GCM', length: 256 }, ['encrypt', 'decrypt']);
+}
 
 export async function hmacBytes(filenameKey, bytes) {
   return new Uint8Array(await crypto.subtle.sign('HMAC', filenameKey, bytes));
@@ -215,6 +225,37 @@ export async function gcmDecrypt(key, nonce, ctBytes, aad = new Uint8Array(0)) {
   ));
 }
 
+/* ---------- gzip(可选压缩层,浏览器 CompressionStream / Node ≥18) ---------- */
+
+/** 当前环境是否支持流式压缩(Safari 16.4+ / Chrome 80+ / Node 18+)。 */
+export function canGzip() {
+  return typeof CompressionStream === 'function' && typeof Response === 'function' && typeof Blob === 'function';
+}
+
+/** gzip 压缩字节。不支持时返回 null,由调用方决定退回 v1。 */
+export async function gzipBytes(bytes) {
+  if (!canGzip()) return null;
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/** 解 gzip。密文认证通过后才会走到这里;解不开 = 文件坏,抛 FormatError。 */
+export async function gunzipBytes(bytes) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new FormatError('当前浏览器不支持解压该文件(需要 Safari 16.4+ / Chrome 80+)');
+  }
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    throw new FormatError('压缩数据损坏,无法解压');
+  }
+}
+
 /* ---------- 库文件封装格式:魔数(4) + 版本(1) + nonce(12) + GCM 密文 ---------- */
 
 function concat(...arrays) {
@@ -225,13 +266,23 @@ function concat(...arrays) {
   return out;
 }
 
-/** 加密任意字节。每次调用生成全新 12B nonce;AAD 绑定文件头。 */
-export async function seal(key, magic, plaintextBytes) {
+/** 加密任意字节。每次调用生成全新 12B nonce;AAD 绑定文件头。
+ *  @param {{version?:number, alreadyGzipped?:boolean}} [opt]
+ *   version=2 时先 gzip(不支持压缩则抛错,调用方应先探测);
+ *   alreadyGzipped=true 表示 plaintextBytes 已是 gzip 数据(调用方比较过压缩收益,避免二次压缩) */
+export async function seal(key, magic, plaintextBytes, opt = {}) {
+  const version = opt.version === FORMAT_VERSION_GZIP ? FORMAT_VERSION_GZIP : FORMAT_VERSION;
+  let body = plaintextBytes;
+  if (version === FORMAT_VERSION_GZIP && !opt.alreadyGzipped) {
+    const zipped = await gzipBytes(plaintextBytes);
+    if (!zipped) throw new CryptoError('当前环境不支持压缩,无法写入 v2 文件');
+    body = zipped;
+  }
   const nonce = crypto.getRandomValues(new Uint8Array(12));
-  const header = concat(te.encode(magic), new Uint8Array([FORMAT_VERSION]), nonce);
+  const header = concat(te.encode(magic), new Uint8Array([version]), nonce);
   const ct = new Uint8Array(await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv: nonce, additionalData: header, tagLength: 128 },
-    key, plaintextBytes,
+    key, body,
   ));
   return concat(header, ct);
 }
@@ -242,8 +293,10 @@ export function parseHeader(bytes, expectedMagic) {
   }
   const magic = td.decode(bytes.slice(0, 4));
   if (magic !== expectedMagic) throw new FormatError(`魔数不符:期望 ${expectedMagic},实际「${magic}」`);
-  if (bytes[4] !== FORMAT_VERSION) throw new FormatError(`不支持的格式版本:${bytes[4]}`);
+  const version = bytes[4];
+  if (!SUPPORTED_VERSIONS.includes(version)) throw new FormatError(`不支持的格式版本:${version}`);
   return {
+    version,
     header: bytes.slice(0, HEADER_LEN),
     nonce: bytes.slice(5, HEADER_LEN),
     ciphertext: bytes.slice(HEADER_LEN),
@@ -252,17 +305,19 @@ export function parseHeader(bytes, expectedMagic) {
 
 /** 解出原始字节。格式问题 → FormatError;认证失败 → CryptoError。 */
 export async function open(key, magic, fileBytes) {
-  const { header, nonce, ciphertext } = parseHeader(fileBytes, magic);
+  const { version, header, nonce, ciphertext } = parseHeader(fileBytes, magic);
+  let plain;
   try {
-    return await gcmDecrypt(key, nonce, ciphertext, header);
+    plain = await gcmDecrypt(key, nonce, ciphertext, header);
   } catch (e) {
     if (e instanceof FormatError) throw e;
     throw new CryptoError('解密失败(密钥不符或密文被篡改)');
   }
+  return version === FORMAT_VERSION_GZIP ? gunzipBytes(plain) : plain;
 }
 
-export async function sealText(key, magic, text) {
-  return seal(key, magic, te.encode(String(text)));
+export async function sealText(key, magic, text, opt = {}) {
+  return seal(key, magic, te.encode(String(text)), opt);
 }
 
 export async function openText(key, magic, fileBytes) {

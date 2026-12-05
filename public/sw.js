@@ -51,6 +51,8 @@ const ASSETS = [
   './js/vaultlib.js',
   './js/api.js',
   './js/lib.js',
+  './js/drafts.js',
+  './js/merge.js',
   './js/render.js',
   './js/search.js',
   './js/session.js',

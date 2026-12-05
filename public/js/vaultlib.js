@@ -4,8 +4,9 @@
 
 import { TRASH_DAYS, TRASH_MAX, normalizeSnaps } from './format.js';
 import {
-  PBKDF2_ITERATIONS_DEFAULT, PBKDF2_ITERATIONS_MIN, PBKDF2_ITERATIONS_MAX, MAGIC, FORMAT_VERSION,
-  clampIterations,
+  PBKDF2_ITERATIONS_DEFAULT, PBKDF2_ITERATIONS_MIN, PBKDF2_ITERATIONS_MAX, MAGIC,
+  FORMAT_VERSION, FORMAT_VERSION_GZIP,
+  clampIterations, canGzip, gzipBytes,
   deriveKekBytes, importKekBytes, deriveAuthKey, sha256Hex,
   generateDekBytes, wrapDek, unwrapDek,
   deriveContentKey, deriveAttachKey, deriveFilenameKey,
@@ -185,7 +186,16 @@ export function normalizeNoteData(raw) {
 /* ---------- 分类文件(密文) ---------- */
 
 export async function encryptCategory(contentKey, noteData) {
-  return sealText(contentKey, MAGIC.CATEGORY, JSON.stringify(noteData));
+  const plain = new TextEncoder().encode(JSON.stringify(noteData));
+  /* v2:先比较压缩收益再决定 —— 空分类/极小分类压完反而更大,不值得多一层。
+   * 省下的不只是 PUT 流量:服务器每次保存/备份都要多存一份同样大小的对象。 */
+  if (canGzip()) {
+    const zipped = await gzipBytes(plain);
+    if (zipped && zipped.length + 24 < plain.length) {
+      return seal(contentKey, MAGIC.CATEGORY, zipped, { version: FORMAT_VERSION_GZIP, alreadyGzipped: true });
+    }
+  }
+  return seal(contentKey, MAGIC.CATEGORY, plain);
 }
 
 export async function decryptCategory(contentKey, fileBytes) {

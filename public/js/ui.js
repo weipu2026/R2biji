@@ -10,6 +10,7 @@ import { Library } from './lib.js';
 import { renderMarkdown } from './render.js';
 import { saveSession, loadSession, clearSession } from './session.js';
 import { TabSync, planSavedCategoryAction } from './tabsync.js';
+import { mergeThreeWay, finalizeMerge, conflictPreview } from './merge.js';
 // ★ 会话态统一收口到 store:下方 `S` 是指向 store 的代理,读写语法与原先完全一致,
 //   但状态已汇聚到单一容器(后续按 feature 拆分时可直接订阅)。见 store.js 顶部说明。
 import { store, createProxy } from './store.js';
@@ -23,16 +24,17 @@ import { runSearch, closeSearch } from './features/search.js';
 import { scheduleClipboardWipe, refreshExportDue, openTrash, exportNoteMd, openPwGenerator } from './features/data.js';
 import {
   showLock, lockNow, autoLock, doUnlock, doCreateLibrary, resumeSession,
-  rememberNow, downloadVaultBackup,
+  rememberNow, downloadVaultBackup, offerVaultBackup, importVaultFile, refreshVaultCache,
 } from './features/lock.js';
 import {
   clickable, renderCategoryList, openCategory, addCategory, renameCategory, deleteCategory,
-  activeNoteData, renderNoteList, openNote, moveNoteSelection,
+  activeNoteData, renderNoteList, openNote, moveNoteSelection, openBackups, openBackupCenter,
+  openAllNotes,
 } from './features/sidebar.js';
 import {
   renderReadView, copyWholeNote, enterEditMode, collectEditChanges, exitEditMode,
   addAttachments, addNote, deleteNote, toggleNotePin, moveNote, bindReadSwipe,
-  pickCategoryForNote, openHistory,
+  pickCategoryForNote, openHistory, toggleFav,
 } from './features/note.js';
 // shell 只导出 boot 给本文件用(「从备份恢复」后要重跑启动流程);
 // 它的入口 start 由 main.js 直接调用,并把手上的 ctx 传进去。
@@ -45,6 +47,11 @@ const S = createProxy(store);
 const $ = (id) => document.getElementById(id);
 
 const IDLE_SAVE_MS = 4000;               // 改动停止 4 秒后自动保存(输入中每次按键都会重置计时)
+/* 本地加密草稿的刷新间隔:有未保存改动时每 5 秒落一次 IndexedDB。
+ * 锁屏/关闭页面前还会**同步补写一次**(见 lockNow),所以正常路径不靠这个间隔兜底;
+ * 它只负责「进程被系统杀掉」这种来不及收尾的情况。 */
+const DRAFT_WRITE_MS = 5000;
+const draftTimers = new Map();
 
 /** 单色描边图标:统一用 SVG 而非 emoji/Unicode 字符 ——
  * 彩色 emoji(📌)与 Unicode 装饰符(☰✎⧉)在 Windows/macOS/Android 上字形各异,
@@ -61,6 +68,7 @@ const ICON = {
   moon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
   sun: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
   trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  history: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>',
   menu: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg>',
   eye: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
   image: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>',
@@ -141,6 +149,8 @@ const ctx = {
   downloadBytes,
   downloadUrl,
   saveAll,
+  retrySaveNow,
+  persistDraftsNow,
   resetStatusPriority,
   /* 长任务的忙态反馈(清理未引用图片等):setStatus 只负责显示与优先级,
    * refreshSaveStatus 负责把状态栏收回权威终态(与导出/恢复同一套口径)。 */
@@ -205,11 +215,23 @@ const ctx = {
   lockNow: (opt) => lockNow(ctx, opt),
   doUnlock: (pw) => doUnlock(ctx, pw),
   doCreateLibrary: (pw, pw2) => doCreateLibrary(ctx, pw, pw2),
+  importVaultFile: (text) => importVaultFile(ctx, text),
+  /* 设置面板的「恢复钥匙」入口:始终用 Library 手里最新的 vault.json,
+   * 避免改密码后点到 store 里旧的那份。 */
+  downloadVaultBackup: () => {
+    const lib = S.lib;
+    if (!lib?.vaultJson) { toast('当前没有可下载的库信息', 'error'); return; }
+    downloadVaultBackup(ctx, lib.vaultJson);
+    toast('恢复钥匙已开始下载;它只含钥匙,不含笔记');
+  },
   resumeSession: () => resumeSession(ctx),
   addCategory: () => addCategory(ctx),
   renameCategory: () => renameCategory(ctx),
   renameLastReadCat: (from, to) => renameLastReadCat(from, to),
   deleteCategory: () => deleteCategory(ctx),
+  openBackups: () => openBackups(ctx),
+  openBackupCenter: () => openBackupCenter(ctx),
+  openAllNotes: (opts) => openAllNotes(ctx, opts),
   openCategory: (n) => openCategory(ctx, n),
   enterEditMode: () => enterEditMode(ctx),
   exitEditMode: () => exitEditMode(ctx),
@@ -217,6 +239,7 @@ const ctx = {
   addAttachments: (files) => addAttachments(ctx, files),
   copyWholeNote: () => copyWholeNote(ctx),
   deleteNote: () => deleteNote(ctx),
+  toggleFav: () => toggleFav(ctx),
   openHistory: () => openHistory(ctx),
   moveNoteSelection: (d) => moveNoteSelection(ctx, d),
   // 触屏滑动翻篇的监听在启动时绑一次(shell.js 的 bindEvents 调),不是事件回调
@@ -300,7 +323,7 @@ export function toast(msg, kind = 'info') {
  * 导出仅为了可测:这是唯一一处「按钮 → 返回值」的映射,写错了不会有任何报错,
  * 只会静默失效(见下面 prompt 分支的注释)。tests/dialog.test.mjs 用极简 DOM 替身覆盖它。
  */
-export function modal({ type, title, label, value = '', text = '', danger = false, password = false, build = null, okLabel = '' }) {
+export function modal({ type, title, label, value = '', text = '', danger = false, password = false, build = null, okLabel = '', cancelLabel = '' }) {
   return new Promise((resolve) => {
     const dlg = $('modal');
     const body = $('modalBody');
@@ -373,7 +396,12 @@ export function modal({ type, title, label, value = '', text = '', danger = fals
       body.appendChild(p);
     }
 
-    if (type === 'custom' && build) build(body); // 调用方自建内容区(回收站列表 / 生成器)
+    /* custom:调用方自建内容区(回收站列表 / 备份列表 / 生成器)。
+     * 第二个参数 choose(v):关闭弹窗并落定 Promise —— 自建列表里的每一项
+     * 都能像内置按钮一样返回选择,不必为「从 10 份备份里挑一份」写 10 层嵌套 confirm。 */
+    if (type === 'custom' && build) {
+      build(body, { choose: (v) => { dlg.close(); settle(v); } });
+    }
 
     const row = document.createElement('div');
     row.className = 'modal-btns';
@@ -404,11 +432,11 @@ export function modal({ type, title, label, value = '', text = '', danger = fals
        * 按钮写成红色的「删除」(2026-10-18 审计 H3)—— 用户会合理怀疑「锁定会删数据」
        * 而不敢点。留空时按 danger 退回「删除 / 确定」。 */
       mkBtn(okLabel || (danger ? '删除' : '确定'), danger ? 'btn danger' : 'btn primary', true);
-      mkBtn('取消', 'btn ghost', false);
+      mkBtn(cancelLabel || '取消', 'btn ghost', false);
     } else if (type === 'conflict') {
       mkBtn('用我的版本覆盖', 'btn danger', 'mine');
-      mkBtn('以磁盘版本为准', 'btn primary', 'disk');
-      mkBtn('取消', 'btn ghost', 'cancel');
+      mkBtn('以云端版本为准', 'btn primary', 'disk');
+      mkBtn('稍后处理', 'btn ghost', 'cancel');
     } else if (type === 'custom') {
       mkBtn('关闭', 'btn ghost', null);
     }
@@ -537,6 +565,8 @@ export function prefixLines(ta, prefix) {
  *   到点(且 S.dirty 已被清空),它会用「已保存」把刚显示的错误盖掉 →
  *   用户看到「已保存」而实际有分类没存上,是**误导性的假绿**。
  *   error 因而是「粘性」的:只有同类 error 或显式 resetStatusPriority() 能改变它。
+ *   ★ 但一轮全量保存成功后必须显式 reset(见 saveAll 尾部),否则重试成功了
+ *     状态栏仍会停在旧的「保存失败」上(2026-12-05 修)。
  */
 let statusRank = -1;
 
@@ -551,6 +581,69 @@ function setStatus(text, kind = 'ok', authoritative = false) {
 /** 显式清零优先级:用户新动作(重新编辑 / 解锁 / 回到锁屏)后允许 ok 重新覆盖 */
 function resetStatusPriority() {
   statusRank = -1;
+}
+
+/* ================= 保存失败的自动重试 =================
+ * 断网/超时/5xx 是可恢复的:用户停手 4 秒自动保存失败后,不该要求他再改一个字
+ * 或按一次 Ctrl+S 才重试。这里只给**网络类**错误排重试;401/413 这类重试也没用,
+ * 交给用户按提示处理。真正的定时器在 scheduleSaveRetry,online 事件会走
+ * ctx.retrySaveNow 提前触发。 */
+const SAVE_RETRY_DELAYS = [2000, 5000, 15000, 30000, 60000];
+let saveRetryTimer = 0;
+let saveRetryAttempt = 0;
+
+function showRetryButton(visible) {
+  const btn = $('btnRetrySave');
+  if (btn) btn.hidden = !visible;
+}
+
+function cancelSaveRetryTimer() {
+  if (saveRetryTimer) clearTimeout(saveRetryTimer);
+  saveRetryTimer = 0;
+}
+
+function clearSaveRetry() {
+  cancelSaveRetryTimer();
+  saveRetryAttempt = 0;
+  showRetryButton(false);
+}
+
+/** 断网/超时/限流/5xx 值得重试;401、413 等业务错误重试只会重复失败。 */
+function isRetryableSaveError(e) {
+  if (e instanceof API.ApiError) {
+    const s = Number(e.status);
+    return s === 0 || s === 408 || s === 425 || s === 429 || s >= 500;
+  }
+  // fetch 的网络错误通常是 TypeError;AbortController 超时是 AbortError。
+  return e?.name === 'AbortError' || e?.name === 'TimeoutError' || e instanceof TypeError;
+}
+
+function scheduleSaveRetry() {
+  if (saveRetryTimer || !S.lib || S.dirty.size === 0) return;
+  // 浏览器明确说离线:不空转定时器,等 shell 的 online 事件叫醒。
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const delay = SAVE_RETRY_DELAYS[Math.min(saveRetryAttempt, SAVE_RETRY_DELAYS.length - 1)];
+  saveRetryAttempt += 1;
+  saveRetryTimer = setTimeout(() => {
+    saveRetryTimer = 0;
+    if (!S.lib || S.dirty.size === 0) { showRetryButton(false); return; }
+    saveAll();
+  }, delay);
+  // Node 单测里失败的保存会留下 2s 定时器;unref 让它不拖住宿主进程。
+  if (typeof saveRetryTimer?.unref === 'function') saveRetryTimer.unref();
+}
+
+/** 手动/联网恢复时立即重试:清掉退避,重新给一次干净的状态。 */
+function retrySaveNow() {
+  cancelSaveRetryTimer();
+  saveRetryAttempt = 0;
+  showRetryButton(false);
+  resetStatusPriority();
+  if (!S.lib || S.dirty.size === 0) {
+    refreshSaveStatus();
+    return Promise.resolve();
+  }
+  return saveAll();
 }
 
 function refreshSaveStatus() {
@@ -570,15 +663,53 @@ function refreshSaveStatus() {
 /** 「登录已失效」只提示一次:他端改过主密码后,每次保存都会 401,
  *  反复弹同一条只会盖住真正该做的事(锁定后重新解锁)。解锁时清零。 */
 let authLostNotified = false;
+/** 「保存成功但旧版备份失败」只提示一次:备份是安全层,不阻断保存,
+ *  但也不能把失败藏在响应字段里让用户永远不知道。 */
+let backupWarned = false;
 
 function markDirty(catName) {
   S.markDirty(catName);
-  // 用户又改了东西 = 进入新一轮保存周期,清掉上一轮残留的 error 粘性,
-  // 否则上次的「保存失败」会永久占住状态栏,即使这次已经存好了
+  /* 用户又改了东西 = 进入新一轮保存周期:清掉上一轮残留的 error 粘性,
+   * 也取消上一轮失败留下的重试定时器(新的一轮自己会排自动保存)。 */
   resetStatusPriority();
+  clearSaveRetry();
   refreshSaveStatus();
   clearTimeout(S.autoSaveTimer);
   S.autoSaveTimer = setTimeout(() => { saveAll(); }, IDLE_SAVE_MS);
+  scheduleDraftWrite(catName);
+}
+
+/** 有未保存改动时周期性把内存数据加密写进 IndexedDB(而不是防抖:
+ *  连续打字十分钟也每 5 秒落一次,不会因为「一直没停手」而永远没有草稿)。 */
+function scheduleDraftWrite(name) {
+  if (!S.lib || draftTimers.has(name)) return;
+  const t = setTimeout(async () => {
+    draftTimers.delete(name);
+    if (!S.lib || !S.dirty.has(name)) return;
+    await S.lib.persistDraft(name);
+    if (S.lib && S.dirty.has(name)) scheduleDraftWrite(name);
+  }, DRAFT_WRITE_MS);
+  draftTimers.set(name, t);
+}
+
+function cancelDraftTimer(name) {
+  const t = draftTimers.get(name);
+  if (t) clearTimeout(t);
+  draftTimers.delete(name);
+}
+
+/** 锁屏 / 关闭页面前的最后一写:把当前所有脏分类的明文加密落盘。
+ *  保存本身可能已经成功(此时 dirty 为空),所以这里只处理真正还脏着的。 */
+async function persistDraftsNow() {
+  if (!S.lib) return 0;
+  const names = [...S.dirty];
+  let wrote = 0;
+  for (const name of names) {
+    if (!S.lib) break;
+    cancelDraftTimer(name);
+    if (await S.lib.persistDraft(name)) wrote += 1;
+  }
+  return wrote;
 }
 
 /**
@@ -598,6 +729,8 @@ function saveAll() {
   S.savePromise = (async () => {
     const names = [...S.dirty];
     let failed = 0;
+    let retryableFailed = 0;
+    let fatalFailed = 0;
     const skippedGone = [];
     const countPairs = [];
     for (const name of names) {
@@ -616,13 +749,26 @@ function saveAll() {
            *   ② cat 不存在 —— **这个分类已被别的标签页/设备删掉**,
            *      本机对它的未保存改动既上不去云、也不再有人管,
            *      必须说一声,否则用户以为改动还在。 */
-          if (!S.lib.categoryInfo(name)) skippedGone.push(name);
+          if (!S.lib.categoryInfo(name)) {
+            skippedGone.push(name);
+            cancelDraftTimer(name);
+            S.lib.discardDraft(name); // 分类已不存在,草稿再留着只会每次解锁弹一次
+          }
           S.clearDirtyIfUnchanged(name, gen);
         } else if (res.conflict) {
           S.clearDirtyIfUnchanged(name, gen);
           await handleConflict(name);
         } else {
           S.clearDirtyIfUnchanged(name, gen);
+          /* 云端已落盘 = 本地草稿完成使命。只有「确实不再脏」才删:
+           * 保存期间用户又改过,草稿是那些新改动的唯一副本,不能一起删。 */
+          if (S.lib && !S.dirty.has(name)) { cancelDraftTimer(name); S.lib.discardDraft(name); }
+          /* 常规保存是「先 CAS 后备份」:主数据已成功,备份失败只如实提示一次,
+           * 绝不像旧实现那样静默吞掉。 */
+          if (S.lib && res.backup === 'failed' && !backupWarned) {
+            backupWarned = true;
+            toast('本次保存成功,但云端旧版本的备份写入失败;建议稍后手动导出一份全库备份', 'warn');
+          }
           // 通知其他标签页:这个分类的云端版本变了,它们手里的是旧数据
           S.tabs?.send({ type: 'cat-saved', name });
           countPairs.push([name, S.lib.categoryInfo(name)?.data?.notes.length ?? null]);
@@ -636,6 +782,8 @@ function saveAll() {
         }
         if (!S.lib) break; // 会话已销毁:不算「保存失败」,别在锁屏上弹红条
         failed += 1;
+        if (isRetryableSaveError(e)) retryableFailed += 1;
+        else fatalFailed += 1;
         console.error('保存失败', name, e);
       }
     }
@@ -647,18 +795,10 @@ function saveAll() {
     for (const name of skippedGone) {
       toast(`「${name}」已被其他标签页删除,本机对它的未保存改动已丢弃`, 'warn');
     }
-    /* ★ skippedGone 也要跑补跑(2026-10-17 审计 P3):旧写法在这里
+    /* ★ resavePending 也要跑补跑(2026-10-17 审计 P3):旧写法在这里
      *   直接清掉 resavePending 就 return,于是保存期间用户按的 Ctrl+S
      *   被静默降级成 4 秒后的自动存 —— 数据不丢,但「立即保存」的语义爽约。
      *   与下面 resavePending 分支同一套逻辑(状态栏 + 300ms 补跑)。 */
-    if (skippedGone.length) {
-      refreshSaveStatus();
-      if (S.resavePending) {
-        S.resavePending = false;
-        setTimeout(() => { saveAll(); }, 300);
-      }
-      return;
-    }
     if (S.resavePending) {
       S.resavePending = false;
       // ★ 必须刷状态栏:走这条分支时主循环已把 dirty 清空,300ms 后的 saveAll
@@ -668,8 +808,25 @@ function saveAll() {
       setTimeout(() => { saveAll(); }, 300);
       return;
     }
-    if (failed > 0) { setStatus(`保存失败 ×${failed}`, 'error'); toast(`${failed} 个分类保存失败,详见控制台`, 'error'); }
-    else refreshSaveStatus();
+    if (failed > 0) {
+      setStatus(`保存失败 ×${failed}`, 'error');
+      showRetryButton(true);
+      if (retryableFailed > 0 && fatalFailed === 0) {
+        scheduleSaveRetry();
+        toast(`${failed} 个分类保存失败(网络恢复后会自动重试,也可点顶部「重试」)`, 'error');
+      } else {
+        // 401/413 等错误重试也不会好,不排自动重试;按钮仍留给用户手动触发。
+        cancelSaveRetryTimer();
+        toast(`${failed} 个分类保存失败,详见控制台`, 'error');
+      }
+    } else {
+      /* 一轮全量保存成功:清掉上一次失败留下的重试与 error 粘性。
+       * 必须在 refreshSaveStatus 之前 reset —— error 是唯一粘性状态,
+       * 否则「手动重试成功」后状态栏仍会显示上一条「保存失败」。 */
+      clearSaveRetry();
+      resetStatusPriority();
+      refreshSaveStatus();
+    }
   })();
   return S.savePromise;
 }
@@ -701,58 +858,185 @@ function syncCatCounts(pairs) {
   }).catch(() => { /* 元信息失败不影响正文,下次保存会再试 */ });
 }
 
-async function handleConflict(name) {
+/**
+ * 保存撞 412 后的冲突处理。
+ *
+ * 正常路径(完整 Library):拉云端 → 解密 → 逐篇三方合并。
+ *   · 无重叠:自动合并并保存,用户只看到一句「已合并」;
+ *   · 有重叠:逐篇问「用我的 / 用云端」,不再整包二选一;
+ *   · 选「稍后」:改动留在脏集,但**不再挂 4 秒定时器**(旧实现会立刻重弹)。
+ * 降级路径(单元测试的瘦身 stub / 库未完全初始化):保留原来的三选一弹窗,
+ * 但文案改为如实描述「以云端为准会丢弃本机改动」,并且同样不再自动重试。
+ */
+async function handleConflict(name, round = 0) {
+  if (!S.lib) return;
+  const cat = S.lib.categoryInfo(name);
+  if (!cat?.data) {
+    // 没有可合并的本地数据(如别处已把它置空):留在待保存队列,不谎报成功
+    if (S.lib) S.markDirty(name);
+    refreshSaveStatus();
+    return;
+  }
+  // 瘦身 stub(测试)没有 keys/dek:走兼容路径
+  if (!S.lib.keys?.contentKey || !S.lib.dek) {
+    await legacyConflict(name);
+    refreshSaveStatus();
+    return;
+  }
+  /* 没有基线(极老草稿 / 未走过 loadCategory 的实例)时不能假装三方合并:
+   * 「云端没有这篇」既可能是删除,也可能是从未存在过,猜错会把已删笔记复活。
+   * 退回整包二选一,让用户明确决定。 */
+  if (!(cat.base instanceof Map)) {
+    await legacyConflict(name);
+    refreshSaveStatus();
+    return;
+  }
+
+  /* ---- 1. 拉云端当前版本并解密 ---- */
+  let theirs; let theirsEtag;
+  try {
+    const got = await API.getCat(name);
+    if (!got) {
+      if (!S.lib) return;
+      S.markDirty(name);
+      toast(`「${name}」已在云端被删除,本机改动仍保留在待保存列表`, 'warn');
+      refreshSaveStatus();
+      return;
+    }
+    theirs = await V.decryptCategory(S.lib.keys.contentKey, got.bytes);
+    theirsEtag = got.etag;
+  } catch (e) {
+    if (!S.lib) return;
+    /* 拉不到/解不开时**绝不**退化成「用我的强制覆盖」:那等于拿本机版本
+     * 去盖一个我们根本没看过的云端版本。保留改动,让用户稍后重试。 */
+    S.markDirty(name);
+    toast(`无法读取「${name}」的云端版本(${e?.message || '网络异常'}),冲突未解决,改动仍保留`, 'error');
+    refreshSaveStatus();
+    return;
+  }
+  if (!S.lib) return;
+
+  /* ---- 2. 三方合并 ---- */
+  const mine = cat.data;
+  const merged = mergeThreeWay(cat.base || null, mine, theirs);
+  const genAtStart = S.dirtyGen.get(name);
+  const choices = new Map();
+  for (let i = 0; i < merged.conflicts.length; i++) {
+    if (!S.lib) return; // 弹窗期间被锁屏/远端锁定:直接退出,绝不碰已销毁的 lib
+    const c = merged.conflicts[i];
+    const title = c.mine?.title || c.theirs?.title || '无标题';
+    const pick = await modal({
+      type: 'confirm',
+      title: `冲突 ${i + 1}/${merged.conflicts.length}:「${title}」`,
+      text: `我的版本:${conflictPreview(c.mine)}`
+        + `\n云端版本:${conflictPreview(c.theirs)}`
+        + '\n\n选「用我的版本」保留本机这一篇;选「用云端版本」放弃本机这一篇;按 Esc 稍后处理(本机改动都还在)。',
+      okLabel: '用我的版本',
+      cancelLabel: '用云端版本',
+    });
+    if (pick === null) {
+      /* ★ 修复「取消后 4 秒又弹」:这里只重新挂脏标记,**不**排自动保存定时器。
+       *   下次用户编辑 / 手动 Ctrl+S 才会再次进入冲突流程。 */
+      if (S.lib) S.markDirty(name);
+      toast('冲突已挂起:本机改动仍保留,不会自动重试;下次编辑或手动保存会再提示', 'warn');
+      refreshSaveStatus();
+      return;
+    }
+    choices.set(c.id, pick ? 'mine' : 'theirs');
+  }
+  if (!S.lib) return;
+
+  const finalData = finalizeMerge(merged, choices);
+  const catNow = S.lib.categoryInfo(name);
+  if (!catNow) { if (S.lib) S.markDirty(name); return; }
+  /* 合并结果也要过一遍归一化:回收站并集可能超出 TRASH_MAX/TRASH_DAYS,
+   * 不清会在下一次保存时把过期/超限条目永久写回云端。 */
+  catNow.data = V.normalizeNoteData(finalData);
+  catNow.lastSeenEtag = theirsEtag;
+  /* 本轮合并的共同祖先是刚读到的云端版本。先把它记为基线:
+   * 若下面的写回失败(网络/备份失败),下次再合并时「本机已含云端改动」才不会被
+   * 误判成双方各改了一遍;写回成功后 saveCategory 会用最终结果覆盖它。 */
+  catNow.base = new Map((theirs.notes || []).map((n) => [
+    n.id, { updatedAt: n.updatedAt ?? null, hash: F.noteFingerprint(n) },
+  ]));
+
+  /* ---- 3. 写回合并结果(先备份云端那一版,失败就中止) ---- */
+  try {
+    const r = await S.lib.saveCategory(name, { backupRequired: true });
+    if (!S.lib) return;
+    if (r?.ok) {
+      if (S.lib) S.clearDirtyIfUnchanged(name, genAtStart);
+      if (S.lib && !S.dirty.has(name)) {
+        cancelDraftTimer(name);
+        S.lib.discardDraft(name);
+      }
+      S.tabs?.send({ type: 'cat-saved', name });
+      syncCatCounts([[name, catNow.data?.notes?.length ?? null]]);
+      toast(merged.conflicts.length
+        ? `「${name}」已按逐篇选择合并保存`
+        : `「${name}」已自动合并双方改动`);
+      refreshSaveStatus();
+      return;
+    }
+    if (r?.conflict && round < 2) {
+      // 合并期间云端又被写了一次:最多再合两轮,避免无限循环
+      return handleConflict(name, round + 1);
+    }
+    if (S.lib) S.markDirty(name);
+    toast(r?.conflict
+      ? `「${name}」云端版本又变了,合并结果仍保留在本机;请稍后再保存`
+      : `「${name}」没有可保存的数据;已放回待保存列表`, 'error');
+  } catch (e) {
+    if (!S.lib) return;
+    S.markDirty(name);
+    toast(`「${name}」合并结果保存失败:${e?.message || e};改动已保留`, 'error');
+  }
+  refreshSaveStatus();
+}
+
+/** 兼容路径:库未完全初始化(或单测 stub)时的整包三选一。
+ *  与主路径共享两条纪律:覆盖前要求服务端先备份;选「稍后」不自动重试。 */
+async function legacyConflict(name) {
   const choice = await modal({
     type: 'conflict',
     title: `「${name}」在云端已被其他设备修改`,
-    text: '旧版本已自动保留在服务器备份里,不会丢失。选「以云端版本为准」将放弃本地未保存的改动。',
+    text: '云端版本已被其他设备修改。选「用我的版本覆盖」会以服务器当前版本为基线覆盖'
+      + '(服务器会先备份它,备份失败则中止);选「以云端版本为准」会放弃本机未保存的改动'
+      + '——这份改动不会上传,也不会出现在服务器备份里。',
   });
+  if (!S.lib) return; // 弹窗期间锁屏:lib 已销毁,任何后续访问都会 TypeError
   const cat = S.lib.categoryInfo(name);
+  if (!cat) return;
   if (choice === 'mine') {
     try {
-      const r = await S.lib.saveCategory(name, { force: true });
-      /* ★ 必须看返回值(2026-09-29 审计 P2-9):saveCategory 在「没有内存数据」时返回
-       *   {skipped:true}、在「云端刚又被改/已被删」时返回 {conflict:true} —— 两种都**不抛错**。
-       *   旧写法丢弃返回值:覆盖其实没发生,却弹了绿字「已覆盖」;而 saveAll 早在弹窗前
-       *   就把它移出了待保存队列 ⇒ 改动**静默脱离保存流程**(违反 DESIGN「绝不静默覆盖」)。
-       *   失败一律放回待保存队列并如实报错,与 catch 分支同一条纪律。 */
+      const r = await S.lib.saveCategory(name, { force: true, backupRequired: true });
+      if (!S.lib) return;
       if (r?.ok) {
         S.tabs?.send({ type: 'cat-saved', name });
         toast(`「${name}」已用本地版本覆盖(云端旧版已备份)`);
       } else {
         S.markDirty(name);
         toast(r?.conflict
-          ? `「${name}」云端版本又变了,本次覆盖未生效;已放回待保存列表,请重试`
+          ? `「${name}」云端版本又变了,本次覆盖未生效;已放回待保存列表`
           : `「${name}」没有可覆盖的本地数据;已放回待保存列表`, 'error');
       }
     } catch (e) {
-      // 覆盖失败必须把该分类放回待保存队列:saveAll 在弹冲突前已把它移出,
-      // 这里若吞掉,改动会永久脱离保存队列、锁定/刷新后无提示丢失
+      if (!S.lib) return;
       S.markDirty(name);
       toast(`「${name}」覆盖保存失败:${e.message};已保留在待保存列表`, 'error');
     }
-  } else if (choice === 'disk') {
-    // 丢弃内存改动,重读云端
-    cat.data = null; cat.lastSeenEtag = null; cat.error = null; cat.transient = null;
-    S.clearDirty(name); // 本地已无未保存改动,别让「未保存」标记一直挂着
-    /* ★ 重载**真的成功**才报喜(2026-10-17 审计 P1):openCategory 失败时
-     *   自己已 toast 过红条并 return false,这里若无条件再报一句
-     *   「已改为云端版本」,用户会同时看到两条自相矛盾的提示。
-     *   (await 不等于校验 —— 旧注释写着「必须 await 重载成功后再报喜」,
-     *   但 await 只等它返回,没看它返回什么。) */
-    const reloaded = S.activeCat === name ? await openCategory(ctx, name) : true;
-    if (reloaded) toast(`「${name}」已改为云端版本,本地未保存的改动已放弃`, 'warn');
-  } else {
-    /* ★ 先判会话存活(2026-10-17 审计 P1):冲突分类在弹窗前就被
-     *   clearDirtyIfUnchanged 移出了脏集,若这期间用户按了老板键、或另一
-     *   标签页锁了屏,lockNow 看到 dirty.size===0 便不等保存、直接
-     *   releaseSession 销毁 lib → 弹窗落定 null 走到这里时 S.lib 已是 null。
-     *   此时 markDirty 会把一个无人再认领的分类塞回脏集:下次解锁后状态栏
-     *   永久显示「有未保存更改」,且第一次保存会对一个用户从未碰过的分类
-     *   做一次无谓 PUT(甚至 412 再弹一次冲突框)。 */
-    if (S.lib) S.markDirty(name); // 留待稍后
+    return;
   }
-  refreshSaveStatus();
+  if (choice === 'disk') {
+    cat.data = null; cat.lastSeenEtag = null; cat.error = null; cat.transient = null;
+    S.clearDirty(name);
+    const reloaded = S.activeCat === name ? await openCategory(ctx, name) : true;
+    if (!S.lib) return;
+    if (reloaded) toast(`「${name}」已改为云端版本,本地未保存的改动已放弃`, 'warn');
+    return;
+  }
+  // 稍后:保留改动,但不排 4 秒自动重试(旧实现会立刻再弹)
+  if (S.lib) S.markDirty(name);
 }
 
 /* ================= 多标签页同步 ================= */
@@ -951,6 +1235,9 @@ export async function enterApp() {
   S.lockMode = null;
   /* 新会话开始:「登录已失效」的提示额度恢复(上一次是上一条会话的事) */
   authLostNotified = false;
+  backupWarned = false;
+  /* 上一条会话失败留下的重试按钮/定时器不能跨会话存在 */
+  clearSaveRetry();
   /* 先复位:解锁有可能是「换了个库」,上一条会话的分类/笔记若留着,界面会显示成
    * 新库里某个同名分类的内容。复位之后再按**当前库**重新定位该读哪篇。 */
   S.activeCat = null;
@@ -989,6 +1276,84 @@ export async function enterApp() {
   refreshSaveStatus();
   startIdleTimer();
   refreshExportDue(ctx);
+  // 不 await:草稿恢复是解锁后的补救动作,不能挡住主界面渲染
+  offerDraftRecovery();
+}
+
+/**
+ * 解锁后检查 IndexedDB 里的本地草稿(保存失败 / 锁屏 / 杀进程留下的)。
+ * 与云端逐字节相同 → 静默丢弃;不同 → 问用户「恢复 / 保留 / 丢弃」。
+ * 恢复时把「草稿基于的旧 etag」一并还原:若云端已变,保存会走 412 → 三方合并,
+ * 绝不用草稿的旧内容静默盖掉别端的新改动。
+ */
+async function offerDraftRecovery() {
+  if (!S.lib) return;
+  let drafts = [];
+  try { drafts = await S.lib.listDrafts(); } catch { return; }
+  for (const meta of drafts) {
+    if (!S.lib) return;
+    if (!S.lib.categoryInfo(meta.cat)) {
+      await S.lib.discardDraft(meta.cat); // 分类已被删,草稿没有落点
+      if (!S.lib) return;
+      continue;
+    }
+    const draft = await S.lib.readDraft(meta.cat);
+    if (!S.lib) return;
+    if (!draft) continue;
+    let serverData;
+    try {
+      serverData = await S.lib.loadCategory(meta.cat);
+    } catch {
+      if (!S.lib) return;
+      continue; // 读不到云端就保留草稿,下次再问;别让用户拿草稿去盖一个未知版本
+    }
+    if (!S.lib) return;
+    if (JSON.stringify(serverData) === JSON.stringify(draft.data)) {
+      await S.lib.discardDraft(meta.cat); // 草稿与云端一致,没有可恢复的东西
+      if (!S.lib) return;
+      continue;
+    }
+    const when = fmtTime(draft.savedAt || Date.now());
+    const restore = await modal({
+      type: 'confirm',
+      title: `发现「${meta.cat}」的本地草稿`,
+      text: `${when} 有 ${draft.data.notes.length} 篇未保存的改动留在这台设备上。`
+        + '恢复会把草稿写回云端(服务器会先备份当前版本);若这期间其他设备也改过,会进入逐篇合并,不会静默覆盖。',
+      okLabel: '恢复草稿',
+    });
+    if (!S.lib) return;
+    if (restore) {
+      const cat = S.lib.categoryInfo(meta.cat);
+      if (!cat) continue;
+      cat.data = draft.data;
+      /* 保留草稿当时的 etag:云端没变 → 直接保存成功;云端变了 → 412 → 三方合并。
+       * 没有 etag(极老草稿)时给一个不可能匹配的哨兵,同样走冲突而不是 force 覆盖。 */
+      cat.lastSeenEtag = draft.etag || 'stale-local-draft';
+      cat.base = Array.isArray(draft.base) ? new Map(draft.base) : null;
+      markDirty(meta.cat);
+      await saveAll();
+      if (!S.lib) return;
+      /* 保存可能失败/冲突/被 Esc 挂起:只有真的不脏了才报「已恢复并保存」。 */
+      if (S.get('dirty').has(meta.cat)) {
+        toast(`草稿已恢复到「${meta.cat}」,但尚未保存成功;改动仍留在本机`, 'warn');
+      } else {
+        toast(`已恢复并保存「${meta.cat}」的本地草稿`);
+      }
+      continue;
+    }
+    const drop = await modal({
+      type: 'confirm', danger: true,
+      title: '这份本地草稿怎么处理?',
+      text: '选「丢弃草稿」会永久删除它;选「取消」则保留,下次解锁再提醒。',
+      okLabel: '丢弃草稿',
+    });
+    if (!S.lib) return;
+    if (drop) {
+      await S.lib.discardDraft(meta.cat);
+      if (!S.lib) return;
+      toast('本地草稿已丢弃');
+    }
+  }
 }
 
 /**
@@ -1122,7 +1487,7 @@ function saveRememberPref() {
 
 async function changePassword() {
   if (!S.lib) return;
-  const pw = await modal({ type: 'prompt', title: '修改主密码', label: `新密码(至少 ${F.PASSWORD_MIN_LEN} 位)`, password: true, text: '只重包数据钥匙,笔记文件一个字节都不会重传。完成后请重新备份 vault.json 到库外。' });
+  const pw = await modal({ type: 'prompt', title: '修改主密码', label: `新密码(至少 ${F.PASSWORD_MIN_LEN} 位)`, password: true, text: '只重包数据钥匙,笔记文件一个字节都不会重传。完成后会提示保存新的恢复钥匙;旧 vault.json 副本仍然有效,必须销毁。' });
   if (pw == null) return;
   const policy = F.assessPassword(pw);
   if (!policy.ok) { toast(policy.msg, 'error'); return; }
@@ -1134,8 +1499,13 @@ async function changePassword() {
     // 改密码换了鉴权令牌(DEK 不变)。本机记住的会话必须同步更新,
     // 否则下次打开会拿旧令牌去请求 → 401 → 被迫重输主密码(等于白记了)。
     rememberNow(ctx, S.lib.dek, API.getToken());
-    downloadVaultBackup(ctx, json);
-    toast('主密码已修改。新的 vault.json 备份已开始下载,请替换手头旧备份!', 'warn');
+    S.set('vaultJson', json);
+    S.set('vaultEtag', S.lib.vaultEtag);
+    /* SW 里的 /api/vault 还是旧版:清掉再联网取一次,否则离线重载时
+     * 旧 vault + 旧密码仍能解锁缓存里的分类。 */
+    await refreshVaultCache(ctx);
+    // 不再静默下载:旧副本仍然有效,先讲清风险,再由用户点击决定要不要新钥匙
+    await offerVaultBackup(ctx, json, 'password');
   } catch (e) {
     toast(`修改失败:${e.message}`, 'error');
   }

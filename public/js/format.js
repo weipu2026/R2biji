@@ -132,6 +132,43 @@ export function planBackupRotation(existingNames, keep = KEEP_BACKUPS_PER_CATEGO
   return backups.slice(keep).map((b) => b.name);
 }
 
+/* ---------- 笔记指纹:逐篇三方合并的「这篇变没变」判据 ---------- */
+
+/** FNV-1a 32 位(带不同初值跑两遍拼成 64 位):
+ *  纯同步、零依赖、几十 MB 文本也在毫秒级;比 JSON.stringify 全量比较省内存,
+ *  比「只看 updatedAt」可靠(时钟回拨/同毫秒连改都不会误判)。 */
+function fnv32(str, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * 笔记内容指纹:参与合并判断的全部用户可见字段。
+ * 含标题/正文/附件引用/排序/置顶/版本历史引用 —— 不含 updatedAt
+ * (同内容不同时间不算改动)。
+ * @param {object} note
+ * @returns {string} 16 位十六进制
+ */
+export function noteFingerprint(note) {
+  if (!note || typeof note !== 'object') return '';
+  const att = Array.isArray(note.attachments)
+    ? note.attachments.map((a) => `${a?.file || ''}:${a?.name || ''}`).join('\u0001')
+    : '';
+  const snaps = Array.isArray(note.snaps)
+    ? note.snaps.map((s) => `${s?.file || ''}:${s?.name || ''}`).join('\u0001')
+    : '';
+  const tags = Array.isArray(note.tags) ? note.tags.join('\u0001') : '';
+  const raw = `${note.title ?? ''}\u0000${note.content ?? ''}\u0000${att}\u0000${note.order ?? ''}`
+    + `\u0000${note.pin === true ? 1 : 0}\u0000${snaps}\u0000${tags}\u0000${note.fav === true ? 1 : 0}`;
+  const a = fnv32(raw, 0x811c9dc5);
+  const b = fnv32(raw, 0x9e3779b9);
+  return a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0');
+}
+
 /** seafile-ignore.txt 内容:只忽略自己的临时文件与备份目录,不忽略 *.enc / vault.json */
 export const SEAFILE_IGNORE_CONTENT = '*.crswap\nbackup/\n';
 
@@ -140,6 +177,41 @@ export function backupArchiveName(date = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return `jmbiji-backup-${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}`
     + `-${p(date.getHours())}${p(date.getMinutes())}.zip`;
+}
+
+/** 恢复钥匙文件名:带本地时间,避免多次下载都叫 vault.json / vault (1).json。 */
+export function vaultBackupFileName(date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `jmbiji-vault-${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}`
+    + `-${p(date.getHours())}${p(date.getMinutes())}.json`;
+}
+
+/** 笔记标签:空格/逗号/顿号分隔,最多 8 个,每个 16 字符。
+ *  标签存进笔记正文所在的分类密文,不新增任何服务端元数据。 */
+export const TAGS_MAX = 8;
+export const TAG_MAX_LEN = 16;
+
+export function parseTags(raw) {
+  const text = Array.isArray(raw) ? raw.join(' ') : String(raw ?? '');
+  const out = [];
+  const seen = new Set();
+  for (const part of text.split(/[,，、;；\s]+/)) {
+    const tag = part.trim().replace(/^#+/, '').slice(0, TAG_MAX_LEN);
+    if (!tag) continue;
+    const key = tag.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= TAGS_MAX) break;
+  }
+  return out;
+}
+
+/** 两个标签列表是否等价(编辑态收尾时判断要不要标脏) */
+export function tagsEqual(a, b) {
+  const x = Array.isArray(a) ? a : [];
+  const y = Array.isArray(b) ? b : [];
+  return x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
 /* ---------- 附件(blob)命名:内容寻址 ---------- */

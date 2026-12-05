@@ -22,7 +22,7 @@ const UI = join(ROOT, 'public', 'js', 'ui.js');
  *  ★ 加新注入项时,**必须**同时更新这里 —— 否则下面的「feature 只用已注入字段」
  *    用例会红,提前拦住「feature 引用了不存在的 ctx 字段」。 */
 const CTX_KEYS = ['dom', 'icons', 'toast', 'modal', 'store', 'markDirty', 'copyText', 'downloadBytes', 'downloadUrl',
-  'saveAll', 'resetStatusPriority', 'setStatus', 'refreshSaveStatus', 'stopIdleTimer', 'enterApp', 'api', 'session', 'vault', 'Library',
+  'saveAll', 'retrySaveNow', 'persistDraftsNow', 'resetStatusPriority', 'setStatus', 'refreshSaveStatus', 'stopIdleTimer', 'enterApp', 'api', 'session', 'vault', 'Library',
   'fmtTime', 'showEmpty', 'closeDrawer', 'renderMarkdown',
   // 本文件私有、但 shell.js 需要的基础设施
   'assessPassword', 'wrapSel', 'prefixLines', 'loadSettings', 'saveSettings', 'saveRememberPref',
@@ -32,9 +32,10 @@ const CTX_KEYS = ['dom', 'icons', 'toast', 'modal', 'store', 'markDirty', 'copyT
   'addNote', 'renderReadView', 'moveNote', 'toggleNotePin', 'pickCategoryForNote', 'openHistory',
   // shell.js 的入口绑定(一律不带 ctx)
   'showLock', 'lockNow', 'doUnlock', 'doCreateLibrary', 'resumeSession', 'reloadVault',
-  'addCategory', 'renameCategory', 'deleteCategory', 'openCategory', 'renameLastReadCat',
+  'importVaultFile', 'downloadVaultBackup', 'openBackupCenter', 'openAllNotes',
+  'addCategory', 'renameCategory', 'deleteCategory', 'openBackups', 'openCategory', 'renameLastReadCat',
   'enterEditMode', 'exitEditMode', 'collectEditChanges', 'addAttachments',
-  'copyWholeNote', 'deleteNote', 'moveNoteSelection', 'bindReadSwipe',
+  'copyWholeNote', 'deleteNote', 'toggleFav', 'moveNoteSelection', 'bindReadSwipe',
   'runSearch', 'closeSearch', 'toggleTheme', 'initTheme', 'openTrash', 'openPwGenerator', 'exportNoteMd',
   // 2026-10-24 A2/B1/B2 新增入口
   'openSettings', 'setThemeMode', 'themeMode', 'reading', 'mono', 'purgeLocalCredentials'];

@@ -32,6 +32,8 @@ function mkLib({ notes, delayMs = 0, fail = null, status = null } = {}) {
     sortedCategories() { return [...this.categories.keys()]; },
     catCount: () => 0,
     catPin: () => false,
+    persistDraft: async () => true,
+    discardDraft: () => {},
     async saveCategory(name) {
       seq.push(`save-start:${name}`);
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
@@ -136,6 +138,34 @@ test('保存失败:必须保留脏标记并提示(不吞改动)', async () => {
       assert.ok(appStore.get('dirty').has('甲'), '失败的分类必须仍在待保存队列里');
       assert.ok(readToasts().some((t) => t.kind === 'error'), '必须有错误提示');
     }
+  });
+});
+
+test('★ 网络失败后手动重试成功:脏标记清空、重试按钮收起、粘性错误必须消失', async () => {
+  let attempts = 0;
+  const lib = mkLib({ notes: { 甲: [{ id: 'n1' }] } });
+  lib.saveCategory = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new TypeError('fetch failed'); // 可重试的网络错误
+    return { ok: true };
+  };
+  await withDom(async () => {
+    setup(lib);
+    appStore.markDirty('甲');
+    await saveAll();
+
+    const status = document.getElementById('saveStatus');
+    const retry = document.getElementById('btnRetrySave');
+    assert.equal(status.textContent, '保存失败 ×1');
+    assert.equal(retry.hidden, false, '失败后必须出现显式重试按钮');
+
+    await ctx.retrySaveNow();
+    await new Promise((r) => setTimeout(r, 850)); // 等状态栏 800ms 防抖落终态
+
+    assert.equal(appStore.get('dirty').size, 0, '重试成功后不得再脏');
+    assert.equal(status.textContent, '已保存',
+      '★ 手动重试成功后被 error 粘住的状态栏必须恢复,不能仍显示保存失败');
+    assert.equal(retry.hidden, true, '成功后重试按钮必须收起');
   });
 });
 

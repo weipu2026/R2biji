@@ -359,6 +359,9 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
   margin: 18px 0 0;
 }
 
+/* 建库态的次级入口:只在服务器没有库时出现,避免被当成普通「恢复备份」 */
+.lock-import { margin-top: 10px; font-size: 12.5px; }
+
 /* 「记住本设备」:必须盖掉 #lockForm input 那条通栏样式(width:100% + 下边距) */
 .remember-row {
   display: flex;
@@ -512,6 +515,21 @@ input, textarea, select { font: inherit; color: inherit; caret-color: var(--acce
 .save-status[data-kind="dirty"] { background: var(--warn-bg); color: var(--warn); }
 .save-status[data-kind="busy"] { background: var(--accent-weak); color: var(--accent); }
 .save-status[data-kind="error"] { background: var(--danger-weak); color: var(--danger); }
+
+/* 保存失败时的显式重试:藏起来不占位,只有真出错才出现 */
+.status-retry {
+  flex-shrink: 0;
+  border: 1px solid var(--danger);
+  background: var(--danger-weak);
+  color: var(--danger);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 5px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.status-retry:hover { background: var(--danger); color: #fff; }
 
 /* 顶栏常驻按钮:日夜 = 描边圆钮,锁定 = 次级描边按钮 + 锁形图标 */
 .top-theme {
@@ -1185,6 +1203,8 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
 /* 移动笔记的目标分类清单:纵向排列 + 间距。
  * 没有这条时 .btn.block 零间距叠放成一整块(2026-09-29 审计);滚动交给 #modalBody。 */
 .cat-pick { display: grid; gap: 8px; }
+/* 历史备份列表:每条一行按钮,最高 40vh 内滚动,避免 10 份撑爆弹窗 */
+.backup-list { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; max-height: 40vh; overflow-y: auto; }
 
 #toasts {
   position: fixed;
@@ -1493,3 +1513,62 @@ mark { background: var(--mark-bg); border-radius: 2px; padding: 0 2px; }
   .blk-copy { display: none !important; }
   @page { margin: 18mm; }
 }
+
+/* ============ 全库视图 / 标签 / 收藏 ============ */
+.all-notes-entry {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  width: 100%; margin: 2px 0 8px; padding: 9px 10px;
+  border: 1px dashed var(--border); border-radius: var(--radius);
+  background: transparent; color: var(--text); font: inherit; text-align: left;
+  cursor: pointer;
+}
+.all-notes-entry:hover { background: var(--hover); border-color: var(--accent); }
+.all-notes-entry:disabled { opacity: .55; cursor: progress; }
+.all-notes-entry:disabled:hover { background: transparent; border-color: var(--border); }
+.all-notes-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.all-notes-hint { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+
+.read-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 16px; }
+.tag-chip {
+  display: inline-flex; align-items: center; padding: 2px 8px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: transparent; color: var(--muted);
+  font: inherit; font-size: 11.5px; line-height: 1.6; cursor: pointer;
+}
+button.tag-chip:hover { color: var(--accent); border-color: var(--accent); }
+.tag-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tag-chip.active { color: var(--panel); background: var(--accent); border-color: var(--accent); }
+.edit-tags {
+  width: 100%; margin: 2px 0 10px; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); font: inherit; font-size: 13px;
+}
+.edit-tags:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+.all-tabs { display: flex; gap: 4px; margin: 2px 0 10px; }
+.all-tab {
+  padding: 5px 12px; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer;
+}
+.all-tab:hover { color: var(--text); background: var(--hover); }
+.all-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.all-tab.active { color: var(--panel); background: var(--accent); }
+.all-tagbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.all-notes-list {
+  max-height: min(52vh, 460px); overflow-y: auto;
+  border-top: 1px solid var(--border); padding-top: 4px;
+}
+.all-cat-head {
+  position: sticky; top: 0; z-index: 1;
+  padding: 7px 2px 5px; background: var(--panel);
+  color: var(--muted); font-size: 11.5px; letter-spacing: .04em;
+}
+.all-note-row {
+  display: flex; flex-direction: column; gap: 3px; width: 100%;
+  padding: 9px 8px; border: 0; border-radius: var(--radius);
+  background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.all-note-row:hover { background: var(--hover); }
+.all-note-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.all-note-title { font-size: 14px; line-height: 1.45; }
+.all-note-meta { color: var(--muted); font-size: 11.5px; line-height: 1.5; }

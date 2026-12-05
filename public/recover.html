@@ -438,22 +438,35 @@ function deriveSubkeyWithUsages(dekBytes, info, usages) {
 function deriveContentKeyEnc(dekBytes) { return deriveSubkeyWithUsages(dekBytes, 'JMBIJI-content-v1', ['encrypt']); }
 function deriveAttachKeyEnc(dekBytes) { return deriveSubkeyWithUsages(dekBytes, 'JMBIJI-attach-v1', ['encrypt']); }
 
+async function gunzipBytes(bytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('当前浏览器不支持解压该文件(需要 Safari 16.4+ / Chrome 80+)');
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch {
+    throw new Error('压缩数据损坏,无法解压');
+  }
+}
+
 async function openJmb(key, magic, fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < HEADER_LEN + TAG_LEN) {
     throw new Error('文件过短或已截断');
   }
   const header = fileBytes.slice(0, HEADER_LEN);
   if (td.decode(header.slice(0, 4)) !== magic) throw new Error('魔数不符(不是本应用的加密文件)');
-  if (fileBytes[4] !== 1) throw new Error(`不支持的格式版本:${fileBytes[4]}`);
+  const version = fileBytes[4];
+  if (version !== 1 && version !== 2) throw new Error(`不支持的格式版本:${version}`);
   const nonce = fileBytes.slice(5, HEADER_LEN);
   const ct = fileBytes.slice(HEADER_LEN);
+  let plain;
   try {
-    return new Uint8Array(await crypto.subtle.decrypt(
+    plain = new Uint8Array(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: nonce, additionalData: header, tagLength: 128 }, key, ct,
     ));
   } catch {
     throw new Error('解密失败(密钥不符或密文被篡改)');
   }
+  return version === 2 ? gunzipBytes(plain) : plain;
 }
 
 /**
@@ -1020,22 +1033,35 @@ function rdrDeriveSubkey(dekBytes, info) {
 function rdrContentKey(dekBytes) { return rdrDeriveSubkey(dekBytes, 'JMBIJI-content-v1'); }
 function rdrAttachKey(dekBytes) { return rdrDeriveSubkey(dekBytes, 'JMBIJI-attach-v1'); }
 
+async function rdrGunzip(bytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('当前浏览器不支持解压该文件(需要 Safari 16.4+ / Chrome 80+)');
+  try {
+    var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch (e) {
+    throw new Error('压缩数据损坏,无法解压');
+  }
+}
+
 async function rdrOpen(key, magic, fileBytes) {
   if (!(fileBytes instanceof Uint8Array) || fileBytes.length < RDR_HEADER_LEN + RDR_TAG_LEN) {
     throw new Error('密文过短或已截断');
   }
   var header = fileBytes.slice(0, RDR_HEADER_LEN);
   if (rdrTd.decode(header.slice(0, 4)) !== magic) throw new Error('魔数不符');
-  if (fileBytes[4] !== 1) throw new Error('不支持的格式版本');
+  var version = fileBytes[4];
+  if (version !== 1 && version !== 2) throw new Error('不支持的格式版本');
   var nonce = fileBytes.slice(5, RDR_HEADER_LEN);
   var ct = fileBytes.slice(RDR_HEADER_LEN);
+  var plain;
   try {
-    return new Uint8Array(await crypto.subtle.decrypt(
+    plain = new Uint8Array(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: nonce, additionalData: header, tagLength: 128 }, key, ct,
     ));
   } catch (e) {
     throw new Error('解密失败(密钥不符或密文被篡改)');
   }
+  return version === 2 ? rdrGunzip(plain) : plain;
 }
 
 /**
