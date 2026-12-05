@@ -197,9 +197,20 @@ test('★ 备份中心:分类删除后仍能从 backup/ 找回并恢复为新分
   const group = groups.find((g) => g.name === '旧分类');
   assert.ok(group, '备份中心必须还能看见已删除分类的备份目录');
   const list = await a.listBackups('旧分类');
-  assert.ok(list.length >= 1);
+  assert.ok(list.length >= 2, '保存与删除应各留下一份备份');
 
-  const name = await a.restoreCategoryFromBackup('旧分类', list[0].file, '恢复分类');
+  /* ★ 不能假设 list[0] 一定是「有笔记那版」:两次备份可能落在同一毫秒,
+   *   服务端只能按上传时间排序,同毫秒时先后不确定(2026-12-05 CI 因此红过一次)。
+   *   按内容找到目标备份,才是在验「能恢复删除前的数据」这件事本身。 */
+  let target = null;
+  for (const b of list) {
+    const bytes = await API.getBackup('旧分类', b.file);
+    const data = await V.decryptCategory(a.keys.contentKey, bytes);
+    if (data.notes?.[0]?.title === '删库前的笔记') { target = b; break; }
+  }
+  assert.ok(target, '备份里必须能找回删除前那版');
+
+  const name = await a.restoreCategoryFromBackup('旧分类', target.file, '恢复分类');
   assert.equal(name, '恢复分类');
   assert.equal(a.categoryInfo('恢复分类').data.notes[0].title, '删库前的笔记');
 
